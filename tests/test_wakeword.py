@@ -50,6 +50,46 @@ class WakeWordTests(unittest.TestCase):
             audio.reset_wakeword()
             model.reset.assert_called_once()
 
+    def test_command_listener_reads_speech_recognition_stream_and_recognizes(self):
+        audio = load_audio()
+        calls = []
+
+        class WrappedStream:
+            # Match SpeechRecognition's read(size), with no PyAudio keywords.
+            def read(self, size):
+                calls.append(("read", size))
+                return b"quiet audio"
+
+        class Microphone:
+            def __enter__(self):
+                calls.append("microphone open")
+                return types.SimpleNamespace(stream=WrappedStream())
+
+            def __exit__(self, *args):
+                calls.append("microphone closed")
+
+        recognizer = Mock()
+        recognizer.listen.side_effect = lambda source, **kwargs: calls.append("listen") or b"recorded"
+        recognizer.recognize_google.side_effect = lambda recording: calls.append("recognize") or "Hello TERI"
+        audio.sr.Recognizer = Mock(return_value=recognizer)
+        audio.sr.Microphone = Mock(return_value=Microphone())
+        audio.audioop.rms = Mock(return_value=0)
+        with patch.object(audio.time, "time", side_effect=[0, 0, 0, 0.5, 1.1]), \
+                patch.object(audio.time, "sleep"):
+            self.assertEqual(audio.recognize_command(), "hello teri")
+        audio.sr.Microphone.assert_called_once_with()
+        self.assertEqual(calls, ["microphone open", ("read", 1024), ("read", 1024),
+                                 "listen", "microphone closed", "recognize"])
+        recognizer.listen.assert_called_once_with(unittest.mock.ANY, timeout=5, phrase_time_limit=10)
+
+    def test_silence_read_failure_is_not_silently_retried(self):
+        audio = load_audio()
+        stream = Mock()
+        stream.read.side_effect = OSError("microphone failed")
+        with self.assertRaisesRegex(OSError, "microphone failed"):
+            audio.wait_for_silence(types.SimpleNamespace(stream=stream))
+        stream.read.assert_called_once_with(1024)
+
     def test_stream_close_and_reopen(self):
         audio = load_audio()
         pa = Mock()

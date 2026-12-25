@@ -113,11 +113,9 @@ def wait_for_silence(source, silence_duration=SILENCE_DURATION, threshold=SILENC
             logger.info("Max silence wait time exceeded, proceeding anyway")
             return
             
-        try:
-            data = source.stream.read(buffer_size, exception_on_overflow=False)
-        except Exception as e:
-            logger.error(f"Error reading audio stream: {e}")
-            continue
+        # SpeechRecognition wraps PyAudio and exposes read(size) only; its
+        # wrapper handles PyAudio's overflow option internally.
+        data = source.stream.read(buffer_size)
         
         rms = audioop.rms(data, 2)
         
@@ -148,7 +146,7 @@ def recognize_command(timeout=5):
             logger.info("Adjusting for ambient noise...")
             recognizer.adjust_for_ambient_noise(source, duration=1)
             
-            logger.info("Listening for command... Please speak after a brief pause.")
+            logger.info("Preparing command capture; wait for the listening message.")
             wait_for_silence(source)
             
             logger.info("Now listening for your command...")
