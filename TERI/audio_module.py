@@ -145,3 +145,28 @@ def shutdown_audio_stream(audio_stream):
         logger.info("Audio stream shutdown complete")
     except Exception as e:
         logger.error(f"Error during audio shutdown: {e}")
+
+
+def listen_for_command_fast():
+    """Faster command recognition for wake word responses"""
+    recognizer = sr.Recognizer()
+    recognizer.energy_threshold = 300
+    recognizer.dynamic_energy_threshold = True
+    recognizer.pause_threshold = 1.0
+    
+    mic = sr.Microphone()
+    with mic as source:
+        recognizer.adjust_for_ambient_noise(source, duration=0.3)
+        print("Quick listening...")
+        audio = recognizer.listen(source, timeout=4, phrase_time_limit=8)
+    try:
+        command = recognizer.recognize_google(audio).lower()
+        print("Recognized:", command)
+        return command
+    except sr.UnknownValueError:
+        print("Could not understand audio")
+        return None
+    except sr.RequestError as e:
+        print(f"Could not request results: {e}")
+        return None
+
