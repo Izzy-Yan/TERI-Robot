@@ -22,7 +22,7 @@ logger = logging.getLogger('Teri')
 try:
     logger.info("Initializing robot modules...")
     from motor_control import init_motor_control, cleanup as motor_cleanup, move_forward, move_backward, turn_left, turn_right
-    from audio_module import get_audio_stream, shutdown_audio_stream, porcupine, listen_for_command_fast
+    from audio_module import get_audio_stream, shutdown_audio_stream, stop_audio_worker, wakeword_detected, reset_wakeword, listen_for_command_fast
     import tts_module
     from commands import handle_command
     import face_module
@@ -97,6 +97,8 @@ class State:
         self.normal_brightness = NORMAL_BRIGHTNESS_MULTIPLIER
 
 state = State()
+speech_threads = set()
+speech_threads_lock = threading.Lock()
 
 # Status Display Functions
 def draw_status_header(window, width):
@@ -148,28 +150,47 @@ def speak_with_mouth_sync(text, pre_delay=None):
         pre_delay = TTS_STARTUP_DELAY
     
     def speech_thread():
+        tts_thread = None
         try:
             tts_thread = threading.Thread(target=lambda: tts_module.speak(text))
-            tts_thread.daemon = True
             tts_thread.start()
-            
             time.sleep(pre_delay)
             state.is_speaking = True
-            
             word_count = len(text.split())
             duration = max(0.8, (word_count / SPEECH_RATE))
             time.sleep(duration)
-            
             state.is_speaking = False
-            
         except Exception as e:
             logger.error(f"Error in speech synchronization: {e}")
             state.is_speaking = False
-    
+        finally:
+            if tts_thread is not None and tts_thread.ident is not None:
+                tts_thread.join()
+            with speech_threads_lock:
+                speech_threads.discard(threading.current_thread())
+
     thread = threading.Thread(target=speech_thread)
-    thread.daemon = True
-    thread.start()
+    with speech_threads_lock:
+        speech_threads.add(thread)
+        try:
+            thread.start()
+        except Exception:
+            speech_threads.remove(thread)
+            raise
     return thread
+
+
+def wait_for_speech_threads():
+    """Keep the mixer alive until asynchronous prompts have finished."""
+    while True:
+        with speech_threads_lock:
+            pending = list(speech_threads)
+        if not pending:
+            return
+        for thread in pending:
+            thread.join(timeout=5.0)
+            if thread.is_alive():
+                logger.warning("Waiting for speech output to finish")
 
 # Image Loading
 def load_face_images():
@@ -405,27 +426,31 @@ def update_display(window, exit_button, mode_button, width, height):
     pygame.display.flip()
 
 # Audio Processing
-def audio_processing_thread(audio_stream):
-    """Audio processing thread - NO THROTTLING"""
+def audio_processing_thread(audio_stream, stop_event):
+    """Own the wake stream until shutdown, including command handoffs."""
     logger.info("Starting audio processing thread")
-    
-    while True:
+    try:
+        while not stop_event.is_set():
+            try:
+                # Reopen after a failed handoff as well as after a command.
+                audio_stream.resume()
+                if wakeword_detected(audio_stream) and not stop_event.is_set():
+                    logger.info("Wake word detected!")
+                    audio_stream.pause()
+                    try:
+                        process_command_sequence()
+                    finally:
+                        reset_wakeword()
+            except Exception as e:
+                if not stop_event.is_set():
+                    logger.error("Error in audio processing: %s", e)
+                    stop_event.wait(1)
+    finally:
         try:
-            if state.processing_command:
-                time.sleep(0.01)  # Minimal sleep when processing
-                continue
-                
-            pcm = audio_stream.read(porcupine.frame_length, exception_on_overflow=False)
-            pcm = struct.unpack_from("h" * porcupine.frame_length, pcm)
-            
-            keyword_index = porcupine.process(pcm)
-            if keyword_index >= 0:
-                logger.info("Wake word detected!")
-                process_command_sequence()
-                
+            shutdown_audio_stream(audio_stream)
         except Exception as e:
-            logger.error(f"Error in audio processing: {e}")
-            time.sleep(0.1)
+            logger.error("Error shutting down audio: %s", e)
+        logger.info("Audio processing thread exiting")
 
 def process_command_sequence():
     """Command processing with visual feedback"""
@@ -574,12 +599,14 @@ def main():
     initialize_hardware()
     window, exit_button, mode_button, width, height = initialize_ui()
     
+    audio_stream = None
+    audio_thread = None
+    stop_event = threading.Event()
     try:
         audio_stream = get_audio_stream()
         logger.info("Audio stream started")
         
-        audio_thread = threading.Thread(target=audio_processing_thread, args=(audio_stream,))
-        audio_thread.daemon = True
+        audio_thread = threading.Thread(target=audio_processing_thread, args=(audio_stream, stop_event))
         audio_thread.start()
         
         speak_with_mouth_sync("Teri online.")
@@ -612,8 +639,11 @@ def main():
         traceback.print_exc()
     finally:
         logger.info("Shutting down...")
-        if 'audio_stream' in locals():
-            shutdown_audio_stream(audio_stream)
+        try:
+            stop_audio_worker(audio_thread, audio_stream, stop_event)
+        except Exception as e:
+            logger.error("Error shutting down audio: %s", e)
+        wait_for_speech_threads()
         try:
             motor_cleanup()
         except Exception as e:

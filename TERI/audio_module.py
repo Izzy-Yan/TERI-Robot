@@ -1,40 +1,100 @@
 # audio_module.py
 import time
-import struct
 import audioop
-import pyaudio
-import pygame
-import speech_recognition as sr
-import subprocess
+import os
+from pathlib import Path
 import logging
+
+import numpy as np
+import pyaudio
+import speech_recognition as sr
 
 logger = logging.getLogger('Teri.Audio')
 
-try:
-    import pvporcupine
-    WAKE_WORD_PATH = "/home/Izzy/Hey-Teri/Hey-Teri_en_raspberry-pi_v3_0_0.ppn"
-    porcupine = pvporcupine.create(
-        access_key="Mh37pu2XZYtcIbw+Dk6mRdHJV7KFqeNgodm2IkxE2e8cKwZQu+R5Uw==",
-        keyword_paths=[WAKE_WORD_PATH]
-    )
-except IOError as e:
-    logger.error(f"Error initializing Porcupine: {e}")
-    raise SystemExit(e)
+# openWakeWord expects mono, 16-bit PCM at 16 kHz, in 80 ms frames.
+SAMPLE_RATE = 16000
+FRAME_LENGTH = 1280
+DEFAULT_MODEL_PATH = Path(__file__).resolve().parent / "models" / "hey_teri.onnx"
 
-pa = pyaudio.PyAudio()
+wakeword_model = None
+wakeword_threshold = 0.5
 
-# Flag for graceful shutdown
-shutdown_flag = False
+
+def init_wakeword():
+    """Load the configured model once; fail clearly if it is unavailable."""
+    global wakeword_model, wakeword_threshold
+    if wakeword_model is not None:
+        return wakeword_model
+    model_path = Path(os.environ.get("TERI_WAKEWORD_MODEL", str(DEFAULT_MODEL_PATH))).expanduser()
+    if not model_path.is_file():
+        raise FileNotFoundError(
+            f"Wake-word model not found: {model_path}. Set TERI_WAKEWORD_MODEL "
+            "to an openWakeWord .onnx model; see README.md."
+        )
+    if model_path.suffix.lower() != ".onnx":
+        raise ValueError("TERI_WAKEWORD_MODEL must point to an ONNX model (.onnx)")
+    wakeword_threshold = float(os.environ.get("TERI_WAKEWORD_THRESHOLD", "0.5"))
+    if not 0.0 < wakeword_threshold <= 1.0:
+        raise ValueError("TERI_WAKEWORD_THRESHOLD must be greater than 0 and at most 1")
+    from openwakeword.model import Model
+    wakeword_model = Model(wakeword_models=[str(model_path)], inference_framework="onnx")
+    logger.info("Loaded openWakeWord model: %s", model_path)
+    return wakeword_model
+
+
+class WakeWordStream:
+    """Own a PortAudio input that can be closed while speech recognition uses it."""
+    def __init__(self):
+        self.pa = pyaudio.PyAudio()
+        self.stream = None
+        try:
+            self.resume()
+        except Exception:
+            self.pa.terminate()
+            raise
+
+    def resume(self):
+        if self.stream is None:
+            self.stream = self.pa.open(rate=SAMPLE_RATE, channels=1,
+                                       format=pyaudio.paInt16, input=True,
+                                       frames_per_buffer=FRAME_LENGTH)
+
+    def pause(self):
+        if self.stream is not None:
+            stream, self.stream = self.stream, None
+            try:
+                if stream.is_active():
+                    stream.stop_stream()
+            finally:
+                stream.close()
+
+    def read(self, *args, **kwargs):
+        return self.stream.read(*args, **kwargs)
+
+    def close(self):
+        try:
+            self.pause()
+        finally:
+            self.pa.terminate()
+
 
 def get_audio_stream():
-    """Create and return audio stream for wake word detection"""
-    return pa.open(
-        rate=porcupine.sample_rate,
-        channels=1,
-        format=pyaudio.paInt16,
-        input=True,
-        frames_per_buffer=porcupine.frame_length
-    )
+    """Create the wake-word model and microphone stream."""
+    init_wakeword()
+    return WakeWordStream()
+
+
+def wakeword_detected(audio_stream):
+    """Read one microphone frame and return whether its score crosses threshold."""
+    pcm = audio_stream.read(FRAME_LENGTH, exception_on_overflow=False)
+    predictions = wakeword_model.predict(np.frombuffer(pcm, dtype=np.int16))
+    return any(float(score) >= wakeword_threshold for score in predictions.values())
+
+
+def reset_wakeword():
+    """Discard pre-command audio and prediction history after an interaction."""
+    if wakeword_model is not None:
+        wakeword_model.reset()
 
 SILENCE_THRESHOLD = 500  # Increased threshold for better detection
 SILENCE_DURATION = 1.0   # Seconds required for silence
@@ -53,12 +113,6 @@ def wait_for_silence(source, silence_duration=SILENCE_DURATION, threshold=SILENC
             logger.info("Max silence wait time exceeded, proceeding anyway")
             return
             
-        # Handle pygame events to prevent UI freezing
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                pygame.quit()
-                raise SystemExit
-        
         try:
             data = source.stream.read(buffer_size, exception_on_overflow=False)
         except Exception as e:
@@ -127,24 +181,32 @@ def listen_for_command():
     return recognize_command()
 
 def shutdown_audio_stream(audio_stream):
-    """Gracefully shutdown audio stream"""
-    global shutdown_flag
-    shutdown_flag = True
-    
+    """Release resources after the audio worker has stopped using them."""
+    global wakeword_model
     try:
         if audio_stream is not None:
-            if audio_stream.is_active():
-                audio_stream.stop_stream()
             audio_stream.close()
-        
-        # Small delay to ensure stream is closed
-        time.sleep(0.2)
-        
-        pa.terminate()
-        porcupine.delete()
+    finally:
+        wakeword_model = None
         logger.info("Audio stream shutdown complete")
-    except Exception as e:
-        logger.error(f"Error during audio shutdown: {e}")
+
+
+def stop_audio_worker(audio_thread, audio_stream, stop_event):
+    """Wait for the worker to finish using audio and release its resources.
+
+    External calls may block; do not tear down resources while the worker uses them.
+    """
+    stop_event.set()
+    if audio_thread is None or audio_thread.ident is None:
+        if audio_stream is not None:
+            shutdown_audio_stream(audio_stream)
+        return
+    while audio_thread.is_alive():
+        audio_thread.join(timeout=5.0)
+        if audio_thread.is_alive():
+            logger.warning("Waiting for the active voice interaction to finish")
+    # Join even an already-finished worker before continuing with teardown.
+    audio_thread.join()
 
 
 def listen_for_command_fast():

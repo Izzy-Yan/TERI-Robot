@@ -22,7 +22,7 @@ logger = logging.getLogger('Teri')
 try:
     logger.info("Initializing robot modules...")
     from motor_control import init_motor_control, cleanup as motor_cleanup, move_forward, move_backward, turn_left, turn_right
-    from audio_module import get_audio_stream, shutdown_audio_stream, porcupine, listen_for_command
+    from audio_module import get_audio_stream, shutdown_audio_stream, stop_audio_worker, wakeword_detected, reset_wakeword, listen_for_command
     import tts_module
     from commands import handle_command
     import face_module
@@ -629,41 +629,31 @@ def update_display(window, exit_button, mode_button, width, height):
     pygame.display.flip()
 
 # ============= Audio Processing =============
-def audio_processing_thread(audio_stream):
-    """Background thread for audio processing and wake word detection"""
+def audio_processing_thread(audio_stream, stop_event):
+    """Own the wake stream until shutdown, including command handoffs."""
     logger.info("Starting audio processing thread")
-    
-    while not state.shutting_down:
-        try:
-            # Skip if currently processing a command
-            if state.processing_command:
-                time.sleep(0.1)
-                continue
-            
-            # Read audio data with error handling
+    try:
+        while not stop_event.is_set():
             try:
-                pcm = audio_stream.read(porcupine.frame_length, exception_on_overflow=False)
-                pcm = struct.unpack_from("h" * porcupine.frame_length, pcm)
+                # Reopen after a failed handoff as well as after a command.
+                audio_stream.resume()
+                if wakeword_detected(audio_stream) and not stop_event.is_set():
+                    logger.info("Wake word detected!")
+                    audio_stream.pause()
+                    try:
+                        process_command_sequence()
+                    finally:
+                        reset_wakeword()
             except Exception as e:
-                if not state.shutting_down:
-                    logger.error(f"Error reading audio: {e}")
-                time.sleep(0.1)
-                continue
-            
-            # Process for wake word detection
-            keyword_index = porcupine.process(pcm)
-            if keyword_index >= 0:
-                logger.info("Wake word detected!")
-                
-                # Process command sequence
-                process_command_sequence()
-                
+                if not stop_event.is_set():
+                    logger.error("Error in audio processing: %s", e)
+                    stop_event.wait(1)
+    finally:
+        try:
+            shutdown_audio_stream(audio_stream)
         except Exception as e:
-            if not state.shutting_down:
-                logger.error(f"Error in audio processing: {e}")
-            time.sleep(1)  # Add delay to avoid tight error loops
-    
-    logger.info("Audio processing thread exiting")
+            logger.error("Error shutting down audio: %s", e)
+        logger.info("Audio processing thread exiting")
 
 def process_command_sequence():
     """Handle the full command processing sequence with improved speech timing"""
@@ -921,14 +911,14 @@ def main():
     audio_stream = None
     audio_thread = None
     
+    stop_event = threading.Event()
     try:
         # Start audio processing
         audio_stream = get_audio_stream()
         logger.info("Audio stream started")
         
         # Start audio processing in a separate thread
-        audio_thread = threading.Thread(target=audio_processing_thread, args=(audio_stream,))
-        audio_thread.daemon = True
+        audio_thread = threading.Thread(target=audio_processing_thread, args=(audio_stream, stop_event))
         audio_thread.start()
         
         # Startup announcement with improved mouth animation
@@ -975,16 +965,10 @@ def main():
         logger.info("Shutting down...")
         state.shutting_down = True
         
-        # Wait a moment for threads to notice shutdown flag
-        time.sleep(0.5)
-        
-        # Shutdown audio
-        if audio_stream is not None:
-            try:
-                shutdown_audio_stream(audio_stream)
-            except Exception as e:
-                logger.error(f"Error shutting down audio: {e}")
-        
+        try:
+            stop_audio_worker(audio_thread, audio_stream, stop_event)
+        except Exception as e:
+            logger.error("Error shutting down audio: %s", e)
         # Cleanup motors
         try:
             motor_cleanup()
