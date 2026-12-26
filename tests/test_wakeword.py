@@ -2,6 +2,7 @@
 import ast
 import importlib.util
 import os
+import struct
 from pathlib import Path
 import sys
 import tempfile
@@ -15,8 +16,22 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def load_audio():
     numpy = types.ModuleType("numpy")
+    class Array:
+        def __init__(self, values):
+            self.values = list(values)
+        def astype(self, _dtype):
+            return self
+        def __truediv__(self, value):
+            return Array(v / value for v in self.values)
+        def __len__(self):
+            return len(self.values)
+        def __setitem__(self, key, value):
+            self.values[key] = value.values
     numpy.int16 = object()
-    numpy.frombuffer = Mock(return_value="pcm samples")
+    numpy.float32 = object()
+    numpy.frombuffer = lambda data, dtype: Array(struct.unpack(f"{len(data) // 2}h", data))
+    numpy.zeros = lambda length, dtype: Array([0.0] * length)
+    numpy.roll = lambda array, shift: Array(array.values[(-shift) % len(array):] + array.values[:(-shift) % len(array)])
     modules = {name: types.ModuleType(name) for name in
                ("audioop", "pyaudio", "pygame", "speech_recognition")}
     modules["numpy"] = numpy
@@ -29,26 +44,56 @@ def load_audio():
 
 
 class WakeWordTests(unittest.TestCase):
-    def test_model_configuration_and_scores(self):
+    def test_local_wake_configuration_sliding_window_and_reset(self):
         audio = load_audio()
-        model = Mock()
-        model.predict.return_value = {"hey_teri": 0.6}
-        model_module = types.ModuleType("openwakeword.model")
-        model_module.Model = Mock(return_value=model)
-        with tempfile.NamedTemporaryFile(suffix=".onnx") as file, \
-                patch.dict(os.environ, TERI_WAKEWORD_MODEL=file.name, TERI_WAKEWORD_THRESHOLD="0.7"), \
-                patch.dict(sys.modules, {"openwakeword": types.ModuleType("openwakeword"),
-                                         "openwakeword.model": model_module}):
-            audio.init_wakeword()
-            model_module.Model.assert_called_once_with(wakeword_models=[file.name], inference_framework="onnx")
+        support_module = types.ModuleType("lwake.listen")
+        support_module.load_support_set = Mock(return_value=[("one.wav", "reference")])
+        features_module = types.ModuleType("lwake.features")
+        features_module.extract_embedding_features = Mock(return_value="features")
+        features_module.dtw_cosine_normalized_distance = Mock(side_effect=[0.10, 0.099])
+        modules = {"lwake": types.ModuleType("lwake"), "lwake.listen": support_module,
+                   "lwake.features": features_module}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"TERI_WAKEWORD_REFERENCE_DIR": directory,
+                                        "TERI_WAKEWORD_THRESHOLD": "0.1",
+                                        "TERI_WAKEWORD_BUFFER_SECONDS": "1.0"}), \
+                patch.dict(sys.modules, modules):
+            detector = audio.init_wakeword()
+            support_module.load_support_set.assert_called_once_with(directory, method="embedding")
             stream = Mock()
-            stream.read.return_value = b"audio"
-            self.assertFalse(audio.wakeword_detected(stream))
-            model.predict.return_value = {"hey_teri": 0.8}
+            stream.read.return_value = struct.pack("4000h", *([16384] * 4000))
+            self.assertFalse(audio.wakeword_detected(stream))  # threshold is strict, as in local-wake
+            buffer = features_module.extract_embedding_features.call_args.kwargs["y"]
+            self.assertEqual(buffer.values[:12000], [0.0] * 12000)
+            self.assertEqual(buffer.values[12000:], [0.5] * 4000)
             self.assertTrue(audio.wakeword_detected(stream))
-            stream.read.assert_called_with(1280, exception_on_overflow=False)
+            stream.read.assert_called_with(4000, exception_on_overflow=False)
             audio.reset_wakeword()
-            model.reset.assert_called_once()
+            self.assertEqual(detector.buffer.values, [0.0] * 16000)
+
+    def test_wakeword_configuration_rejects_missing_and_invalid_inputs(self):
+        audio = load_audio()
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(os.environ, {"TERI_WAKEWORD_REFERENCE_DIR": directory + "/missing"}):
+                with self.assertRaises(FileNotFoundError):
+                    audio.init_wakeword()
+            for key, value in (("TERI_WAKEWORD_THRESHOLD", "nan"),
+                               ("TERI_WAKEWORD_THRESHOLD", "0"),
+                               ("TERI_WAKEWORD_BUFFER_SECONDS", "0.5")):
+                with self.subTest(key=key, value=value), \
+                        patch.dict(os.environ, {"TERI_WAKEWORD_REFERENCE_DIR": directory, key: value}, clear=True):
+                    with self.assertRaises(ValueError):
+                        audio.init_wakeword()
+            support = types.ModuleType("lwake.listen")
+            support.load_support_set = Mock(return_value=[])
+            features = types.ModuleType("lwake.features")
+            features.extract_embedding_features = Mock()
+            features.dtw_cosine_normalized_distance = Mock()
+            with patch.dict(os.environ, {"TERI_WAKEWORD_REFERENCE_DIR": directory}, clear=True), \
+                    patch.dict(sys.modules, {"lwake": types.ModuleType("lwake"),
+                                             "lwake.listen": support, "lwake.features": features}):
+                with self.assertRaisesRegex(ValueError, "No valid"):
+                    audio.init_wakeword()
 
     def test_command_listener_reads_speech_recognition_stream_and_recognizes(self):
         audio = load_audio()
@@ -99,7 +144,7 @@ class WakeWordTests(unittest.TestCase):
         pa.open.side_effect = [first, second]
         audio.pyaudio.PyAudio = Mock(return_value=pa)
         stream = audio.WakeWordStream()
-        pa.open.assert_called_with(rate=16000, channels=1, format=8, input=True, frames_per_buffer=1280)
+        pa.open.assert_called_with(rate=16000, channels=1, format=8, input=True, frames_per_buffer=4000)
         stream.pause()
         first.stop_stream.assert_called_once()
         first.close.assert_called_once()
@@ -126,6 +171,46 @@ class WakeWordTests(unittest.TestCase):
                 exec(compile(ast.Module(body=[func], type_ignores=[]), entry, "exec"), env)
                 env["audio_processing_thread"](stream, stop)
                 self.assertEqual(calls, ["resume", "pause", "command", "reset", "close"])
+
+    def test_real_stream_handoff_reopens_after_command_in_both_entry_points(self):
+        for entry in ("teri_brain.py", "main.py"):
+            with self.subTest(entry=entry):
+                audio = load_audio()
+                calls = []
+                stop = threading.Event()
+                pa = Mock()
+                first, second = Mock(), Mock()
+                for label, stream in (("first", first), ("second", second)):
+                    stream.is_active.return_value = True
+                    stream.stop_stream.side_effect = lambda label=label: calls.append(label + " stop")
+                    stream.close.side_effect = lambda label=label: calls.append(label + " close")
+                first.read.side_effect = lambda *args, **kwargs: calls.append("wake read") or b"wake"
+                def second_read(*args, **kwargs):
+                    calls.append("resumed read")
+                    stop.set()
+                    return b"next"
+                second.read.side_effect = second_read
+                def open_stream(**kwargs):
+                    calls.append("open")
+                    return first if calls.count("open") == 1 else second
+                pa.open.side_effect = open_stream
+                pa.terminate.side_effect = lambda: calls.append("terminate")
+                audio.pyaudio.PyAudio = Mock(return_value=pa)
+                audio.wakeword_detector = Mock()
+                audio.wakeword_detector.process.side_effect = [True, False]
+                stream = audio.WakeWordStream()
+                tree = ast.parse((ROOT / "TERI" / entry).read_text())
+                func = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                            and n.name == "audio_processing_thread")
+                env = {"logger": Mock(), "wakeword_detected": audio.wakeword_detected,
+                       "process_command_sequence": lambda: calls.append("command"),
+                       "reset_wakeword": audio.reset_wakeword,
+                       "shutdown_audio_stream": audio.shutdown_audio_stream}
+                exec(compile(ast.Module(body=[func], type_ignores=[]), entry, "exec"), env)
+                env["audio_processing_thread"](stream, stop)
+                self.assertEqual(calls, ["open", "wake read", "first stop", "first close",
+                                         "command", "open", "resumed read", "second stop",
+                                         "second close", "terminate"])
 
     def test_shutdown_waits_for_active_interaction_in_both_entry_points(self):
         for entry in ("teri_brain.py", "main.py"):

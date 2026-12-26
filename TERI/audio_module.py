@@ -4,6 +4,7 @@ import audioop
 import os
 from pathlib import Path
 import logging
+import math
 
 import numpy as np
 import pyaudio
@@ -11,35 +12,68 @@ import speech_recognition as sr
 
 logger = logging.getLogger('Teri.Audio')
 
-# openWakeWord expects mono, 16-bit PCM at 16 kHz, in 80 ms frames.
+# Match local-wake's default 250 ms sliding window and 16 kHz mono audio.
 SAMPLE_RATE = 16000
-FRAME_LENGTH = 1280
-DEFAULT_MODEL_PATH = Path(__file__).resolve().parent / "models" / "hey_teri.onnx"
+FRAME_LENGTH = 4000
+DEFAULT_REFERENCE_DIR = Path.home() / "teri-wake-reference"
+MIN_BUFFER_SECONDS = 12400 / SAMPLE_RATE
 
-wakeword_model = None
-wakeword_threshold = 0.5
+wakeword_detector = None
+
+
+class LocalWakeDetector:
+    """Compare a sliding microphone window to recorded local-wake references."""
+    def __init__(self, reference_dir, threshold, buffer_seconds):
+        from lwake.listen import load_support_set
+        from lwake.features import extract_embedding_features, dtw_cosine_normalized_distance
+
+        self.references = load_support_set(str(reference_dir), method="embedding")
+        if not self.references:
+            raise ValueError(f"No valid .wav wake-word references found in {reference_dir}")
+        self.extract_features = extract_embedding_features
+        self.distance = dtw_cosine_normalized_distance
+        self.threshold = threshold
+        self.buffer_length = int(buffer_seconds * SAMPLE_RATE)
+        self.reset()
+
+    def reset(self):
+        self.buffer = np.zeros(self.buffer_length, dtype=np.float32)
+
+    def process(self, pcm):
+        samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        if len(samples) != FRAME_LENGTH:
+            raise ValueError(f"Expected {FRAME_LENGTH} audio samples, got {len(samples)}")
+        self.buffer = np.roll(self.buffer, -len(samples))
+        self.buffer[-len(samples):] = samples
+        features = self.extract_features(y=self.buffer, sample_rate=SAMPLE_RATE)
+        if features is None:
+            return False
+        for filename, reference in self.references:
+            score = self.distance(features, reference)
+            if score < self.threshold:
+                logger.info("Wake reference %s matched (distance %.4f)", filename, score)
+                return True
+        return False
 
 
 def init_wakeword():
-    """Load the configured model once; fail clearly if it is unavailable."""
-    global wakeword_model, wakeword_threshold
-    if wakeword_model is not None:
-        return wakeword_model
-    model_path = Path(os.environ.get("TERI_WAKEWORD_MODEL", str(DEFAULT_MODEL_PATH))).expanduser()
-    if not model_path.is_file():
-        raise FileNotFoundError(
-            f"Wake-word model not found: {model_path}. Set TERI_WAKEWORD_MODEL "
-            "to an openWakeWord .onnx model; see README.md."
-        )
-    if model_path.suffix.lower() != ".onnx":
-        raise ValueError("TERI_WAKEWORD_MODEL must point to an ONNX model (.onnx)")
-    wakeword_threshold = float(os.environ.get("TERI_WAKEWORD_THRESHOLD", "0.5"))
-    if not 0.0 < wakeword_threshold <= 1.0:
-        raise ValueError("TERI_WAKEWORD_THRESHOLD must be greater than 0 and at most 1")
-    from openwakeword.model import Model
-    wakeword_model = Model(wakeword_models=[str(model_path)], inference_framework="onnx")
-    logger.info("Loaded openWakeWord model: %s", model_path)
-    return wakeword_model
+    """Load the reference set once and validate the detector configuration."""
+    global wakeword_detector
+    if wakeword_detector is not None:
+        return wakeword_detector
+    reference_dir = Path(os.environ.get("TERI_WAKEWORD_REFERENCE_DIR", str(DEFAULT_REFERENCE_DIR))).expanduser()
+    if not reference_dir.is_dir():
+        raise FileNotFoundError(f"Wake-word reference directory not found: {reference_dir}")
+    threshold = float(os.environ.get("TERI_WAKEWORD_THRESHOLD", "0.1"))
+    if not math.isfinite(threshold) or threshold <= 0:
+        raise ValueError("TERI_WAKEWORD_THRESHOLD must be a positive finite distance")
+    buffer_seconds = float(os.environ.get("TERI_WAKEWORD_BUFFER_SECONDS", "1.0"))
+    if not math.isfinite(buffer_seconds) or buffer_seconds < MIN_BUFFER_SECONDS:
+        raise ValueError(f"TERI_WAKEWORD_BUFFER_SECONDS must be at least {MIN_BUFFER_SECONDS:.3f}")
+    wakeword_detector = LocalWakeDetector(reference_dir, threshold, buffer_seconds)
+    logger.info("Loaded %d wake references from %s (threshold %s, buffer %ss)",
+                len(wakeword_detector.references), reference_dir, threshold, buffer_seconds)
+    return wakeword_detector
 
 
 class WakeWordStream:
@@ -79,22 +113,21 @@ class WakeWordStream:
 
 
 def get_audio_stream():
-    """Create the wake-word model and microphone stream."""
+    """Create the wake-word detector and microphone stream."""
     init_wakeword()
     return WakeWordStream()
 
 
 def wakeword_detected(audio_stream):
-    """Read one microphone frame and return whether its score crosses threshold."""
+    """Read and compare one 250 ms microphone frame."""
     pcm = audio_stream.read(FRAME_LENGTH, exception_on_overflow=False)
-    predictions = wakeword_model.predict(np.frombuffer(pcm, dtype=np.int16))
-    return any(float(score) >= wakeword_threshold for score in predictions.values())
+    return wakeword_detector.process(pcm)
 
 
 def reset_wakeword():
-    """Discard pre-command audio and prediction history after an interaction."""
-    if wakeword_model is not None:
-        wakeword_model.reset()
+    """Discard pre-command audio after an interaction."""
+    if wakeword_detector is not None:
+        wakeword_detector.reset()
 
 SILENCE_THRESHOLD = 500  # Increased threshold for better detection
 SILENCE_DURATION = 1.0   # Seconds required for silence
@@ -180,12 +213,12 @@ def listen_for_command():
 
 def shutdown_audio_stream(audio_stream):
     """Release resources after the audio worker has stopped using them."""
-    global wakeword_model
+    global wakeword_detector
     try:
         if audio_stream is not None:
             audio_stream.close()
     finally:
-        wakeword_model = None
+        wakeword_detector = None
         logger.info("Audio stream shutdown complete")
 
 
