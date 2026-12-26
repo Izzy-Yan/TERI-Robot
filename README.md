@@ -3,7 +3,7 @@ TERI (Technological Exploration of Robotic Intelligence) is a low-cost AI-powere
 
 ## local-wake voice setup on Raspberry Pi
 
-The launch script runs `TERI/teri_brain.py`; `TERI/main.py` is the alternate entry point. Both use local-wake to compare microphone audio with recorded wake-phrase examples. Wake detection is local and needs no wake-word training or subscription. Existing Google speech recognition, gTTS speech output, and the Together AI fallback still require network access.
+The launch script runs `TERI/teri_brain.py`; `TERI/main.py` is the alternate entry point. Both use local-wake to compare microphone audio with recorded wake-phrase examples. Wake detection is local and needs no wake-word training or subscription. Existing Google speech recognition, gTTS speech output, and the Groq conversation fallback still require network access.
 
 The defaults match the standalone Pi test: reference recordings in `~/teri-wake-reference`, distance threshold `0.1`, one-second buffer, and a 0.25-second sliding step. Configure the first three using `TERI_WAKEWORD_REFERENCE_DIR`, `TERI_WAKEWORD_THRESHOLD`, and `TERI_WAKEWORD_BUFFER_SECONDS`. The threshold is a distance: values below it trigger detection, so increasing it generally makes detection more sensitive. Buffer length must be at least 0.775 seconds. A previously exported `TERI_WAKEWORD_THRESHOLD` from openWakeWord will override the new default; unset it or set it explicitly to `0.1`.
 
@@ -49,6 +49,35 @@ python teri_brain.py
 Alternatively run `./start_teri.sh` from the same directory for the normal two-process launch (it also expects `~/teri_vision_env`), or `python main.py` for the alternate entry point. Say “Hey Teri,” wait for “Yes?” and the listening log, then say “what time is it.” Confirm the response and animation, then repeat to verify the wake microphone reopens. Check ordinary conversation, silence, and speaker output for false triggers, and try the intended speakers and distances. A higher distance threshold can increase both detections and false triggers; test adjustments in the actual room.
 
 TERI reads 16 kHz, mono, 16-bit microphone audio and converts it to float samples for local-wake. It closes the wake stream before speech recognition opens the default microphone, and resets its detection window before reopening. The standalone detector worked on the Pi; the integrated code must also be tested there. The wake worker waits for any active voice interaction during shutdown.
+
+### Groq conversation setup
+
+Built-in commands still run first. If no command matches, TERI asks Groq for a brief conversational answer using `openai/gpt-oss-20b` by default. It uses the Groq account's free plan if your account is on that plan; model availability and quotas can change. Check [Groq's model list](https://console.groq.com/docs/models) and [free-plan rate limits](https://console.groq.com/docs/rate-limits). An account and API key are required; the key is not stored in the repository.
+
+On the Pi, install the SDK into the same environment used by the brain:
+
+```bash
+source ~/teri_env/bin/activate
+python -m pip install groq
+```
+
+In the same terminal where you will launch TERI, enter the key without displaying it or placing it in shell history:
+
+```bash
+read -rs -p "Groq API key: " GROQ_API_KEY
+printf '\n'
+export GROQ_API_KEY
+```
+
+Optionally select another model available to your Groq account:
+
+```bash
+export TERI_GROQ_MODEL="openai/gpt-oss-20b"
+```
+
+Launch `python teri_brain.py` or `./start_teri.sh` from the `TERI` directory in that same terminal so the process inherits the environment. A new shell or service must be configured separately to provide the key securely. Do not place it in source files or tracked configuration.
+
+To test, say “Hey Teri”, wait for the listening prompt, and ask a question that does not match a built-in command, such as “Explain how the moon formed.” Check for a spoken answer and normal animations. Ask for the time to confirm built-in commands still work. For a missing-key check, temporarily run TERI from a shell with `GROQ_API_KEY` unset and ask a non-built-in question; TERI should say its conversation service needs setup. Missing keys, unavailable services, and rate limits produce spoken fallback messages. Requests use a 15-second SDK timeout and do not automatically retry, but other speech and network calls have their own behavior.
 
 ### Shutdown and historical backup
 

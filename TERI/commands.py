@@ -10,12 +10,10 @@ from motor_control import move_forward, move_backward, turn_left, turn_right
 from sleep_mode import sleep_mode
 import os
 import sys
-from together import Together
 from place_recognition import place_recognizer
 
 class CommandHandler:
     def __init__(self):
-        self.client = Together(api_key="a5dbf794ba65b3aaa6c8831d30b5dfb2aa791ffb4ddf651b7281518cfeb1c960")
         self.built_in_commands = self._initialize_commands()
         self.didnt_understand_responses = [
             "I'm sorry, I didn't catch that. Could you please repeat?",
@@ -194,11 +192,28 @@ class CommandHandler:
         else:
             return f"I am awake and active. My next weekday alarm is scheduled for {status['next_alarm']}."
 
-    def together_ai_response(self, prompt):
-        """Get response from Together AI with improved error handling"""
+    def groq_ai_response(self, prompt):
+        """Return a short conversational response without exposing API secrets."""
+        api_key = os.environ.get("GROQ_API_KEY", "").strip()
+        if not api_key:
+            return "My conversation service isn't configured yet. Please ask my owner to set it up."
+
         try:
-            response = self.client.chat.completions.create(
-                model="meta-llama/Llama-3.2-3B-Instruct-Turbo",
+            import groq
+        except ImportError:
+            return "My conversation service isn't available right now. Please try again later."
+
+        client = None
+        try:
+            client = groq.Groq(api_key=api_key, timeout=15.0, max_retries=0)
+            model = os.environ.get("TERI_GROQ_MODEL", "openai/gpt-oss-20b").strip()
+            if not model:
+                model = "openai/gpt-oss-20b"
+            model_options = {}
+            if model in ("openai/gpt-oss-20b", "openai/gpt-oss-120b"):
+                model_options = {"reasoning_effort": "low", "reasoning_format": "hidden"}
+            response = client.chat.completions.create(
+                model=model,
                 messages=[
                     {
                         "role": "system",
@@ -209,13 +224,30 @@ class CommandHandler:
                         "content": f"Answer in 1-2 complete sentences: {prompt}"
                     }
                 ],
-                max_tokens=70,
-                temperature=0.3
+                max_completion_tokens=1024,
+                temperature=0.3,
+                **model_options
             )
-            return self.clean_text(response.choices[0].message.content)
-        except Exception as e:
-            print(f"Error contacting Together AI: {e}")
-            return "I'm having trouble with my language processing right now. Could you try rephrasing that?"
+            text = response.choices[0].message.content or ""
+            # Some configurable models may include reasoning in their text.
+            text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+            text = re.sub(r"<think>.*\Z", "", text, flags=re.DOTALL | re.IGNORECASE)
+            return text.strip() if text.strip() else (
+                "I'm having trouble finding an answer right now. Please try again."
+            )
+        except groq.RateLimitError:
+            return "I've reached my conversation limit for now. Please try again later."
+        except groq.APIConnectionError:
+            return "I can't reach my conversation service right now. Please try again later."
+        except Exception:
+            # Provider errors may contain request details. Do not log them or the key.
+            return "I'm having trouble with my conversation service right now. Please try again later."
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
     def extract_feet(self, command):
         """Extract number of feet from movement command"""
@@ -513,7 +545,7 @@ class CommandHandler:
                 return
 
             # 8. AI response as fallback
-            ai_response = self.together_ai_response(command)
+            ai_response = self.groq_ai_response(command)
             if ai_response:
                 speak(ai_response)
             else:
