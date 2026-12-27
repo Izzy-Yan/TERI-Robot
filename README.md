@@ -84,3 +84,30 @@ To test, say “Hey Teri”, wait for the listening prompt, and ask a question t
 On exit, both active entry points stop accepting wake words and wait for an active voice interaction and the audio worker to finish before closing Pygame. The alternate `main.py` also waits for its asynchronous speech prompts. Microphone capture normally has listening limits, but speech synthesis, recognition, command handling, device reads, and other external calls cannot always be interrupted safely. If one does not return, graceful shutdown can wait indefinitely and logs a waiting message every five seconds; forcibly terminating the process cannot guarantee application-level cleanup. The sleep-mode alarm has its own background thread and is outside the wake-worker shutdown coordination.
 
 `TERI/teri_brain_backup.py` is a historical backup, not the active launch-script entry point. It still expects the removed Porcupine interface in `audio_module.py` and cannot run unchanged with the current local-wake audio module. The launch script uses `teri_brain.py`.
+
+### Speech-driven mouth animation
+
+TERI uses its existing `open.png` and `closed.png` poses. The decoded gTTS
+sound is measured in 40 ms windows before playback; the display follows those
+levels and closes for quiet portions and at the end. This is volume-based, not
+phoneme lip-sync, and mixer/display latency and quiet speech can affect timing.
+The two images cannot show intermediate mouth shapes. For a smoother result,
+provide matching half-open and other mouth-shape artwork with the same canvas,
+eyes, colors, and alignment as the existing 1360 × 588 images.
+
+On the Pi, launch TERI using the normal instructions above, then watch the
+startup announcement and ask a question that produces a longer response. Listen
+for pauses and check that the mouth closes during them and after playback. Try
+both a built-in command and a Groq conversation, then repeat the wake phrase to
+check normal operation. `python main.py` exercises the alternate entry point.
+gTTS requires network access. This change needs no new package: the analysis
+runs once per utterance on the already-decoded mixer samples. If analysis fails,
+speech still plays and the mouth stays closed; check the Teri.TTS logs. Timing
+and thresholds have not yet been calibrated on the Pi's actual display and
+speaker setup.
+
+Run the hardware-free checks from the repository root with:
+
+```bash
+python -m unittest discover -s tests
+```

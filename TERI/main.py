@@ -52,8 +52,8 @@ SPEECH_RATE = 3.0
 SLEEP_BRIGHTNESS_MULTIPLIER = 0.4
 NORMAL_BRIGHTNESS_MULTIPLIER = 1.0
 
-CLOSED_MOUTH_IMAGE = "/home/Izzy/TERI/TERI/closed.png"
-OPEN_MOUTH_IMAGE = "/home/Izzy/TERI/TERI/open.png"
+CLOSED_MOUTH_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "closed.png")
+OPEN_MOUTH_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "open.png")
 
 # Global State
 class State:
@@ -150,22 +150,9 @@ def speak_with_mouth_sync(text, pre_delay=None):
         pre_delay = TTS_STARTUP_DELAY
     
     def speech_thread():
-        tts_thread = None
         try:
-            tts_thread = threading.Thread(target=lambda: tts_module.speak(text))
-            tts_thread.start()
-            time.sleep(pre_delay)
-            state.is_speaking = True
-            word_count = len(text.split())
-            duration = max(0.8, (word_count / SPEECH_RATE))
-            time.sleep(duration)
-            state.is_speaking = False
-        except Exception as e:
-            logger.error(f"Error in speech synchronization: {e}")
-            state.is_speaking = False
+            tts_module.speak(text)
         finally:
-            if tts_thread is not None and tts_thread.ident is not None:
-                tts_thread.join()
             with speech_threads_lock:
                 speech_threads.discard(threading.current_thread())
 
@@ -286,16 +273,9 @@ def initialize_ui():
 
 # Animation Functions
 def update_mouth_animation():
-    """Update mouth animation states"""
-    current_time = time.time()
-    
-    if state.is_speaking:
-        if current_time - state.last_mouth_change > MOUTH_CHANGE_TIME:
-            state.mouth_state = "closed" if state.mouth_state == "open" else "open"
-            state.last_mouth_change = current_time
-    elif state.mouth_state == "open":
-        state.mouth_state = "closed"
-        state.last_mouth_change = current_time
+    """Display the pose corresponding to the current speech audio."""
+    state.mouth_state = "open" if tts_module.is_mouth_open() else "closed"
+
 
 def draw_buttons(window, exit_button, mode_button):
     """Draw control buttons"""
@@ -458,7 +438,7 @@ def process_command_sequence():
         state.processing_command = True
         state.is_listening = True  # Show "Listening..."
         
-        speak_with_mouth_sync("Yes?")
+        speak_with_mouth_sync("Yes?").join()
         time.sleep(0.3)  # Brief pause
         
         command = listen_for_command_fast()

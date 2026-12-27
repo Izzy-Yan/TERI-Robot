@@ -68,8 +68,8 @@ SLEEP_BRIGHTNESS_MULTIPLIER = 0.4  # 40% brightness in sleep mode (60% dimmed)
 NORMAL_BRIGHTNESS_MULTIPLIER = 1.0  # 100% brightness when awake
 
 # Image paths
-CLOSED_MOUTH_IMAGE = "/home/Izzy/TERI/TERI/closed.png"
-OPEN_MOUTH_IMAGE = "/home/Izzy/TERI/TERI/open.png"
+CLOSED_MOUTH_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "closed.png")
+OPEN_MOUTH_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "open.png")
 
 # ============= Global State =============
 class State:
@@ -299,19 +299,9 @@ def initialize_ui():
 
 # ============= Core Animation and Display Functions =============
 def update_mouth_animation():
-    """Update mouth animation states based on speaking status"""
-    current_time = time.time()
-    
-    # Animate mouth while speaking (TTS is active)
-    if state.is_speaking:
-        # Animate mouth while speaking (open/close every MOUTH_CHANGE_TIME seconds)
-        if current_time - state.last_mouth_change > MOUTH_CHANGE_TIME:
-            state.mouth_state = "closed" if state.mouth_state == "open" else "open"
-            state.last_mouth_change = current_time
-    # Auto-close mouth if not speaking
-    elif state.mouth_state == "open":
-        state.mouth_state = "closed"
-        state.last_mouth_change = current_time
+    """Display the pose corresponding to the current speech audio."""
+    state.mouth_state = "open" if tts_module.is_mouth_open() else "closed"
+
 
 def draw_thinking_dots(window, width, height):
     """Draw animated thinking dots like iMessage typing indicator"""
@@ -910,6 +900,7 @@ def main():
     
     audio_stream = None
     audio_thread = None
+    startup_thread = None
     
     stop_event = threading.Event()
     try:
@@ -922,8 +913,9 @@ def main():
         audio_thread.start()
         
         # Startup announcement with improved mouth animation
-        speak_with_mouth_sync("Teri is online and ready.")
-        time.sleep(0.5)  # Small delay after startup message
+        startup_thread = threading.Thread(target=speak_with_mouth_sync,
+                                          args=("Teri is online and ready.",))
+        startup_thread.start()
         
         # Main event loop
         logger.info("Entering main loop")
@@ -982,6 +974,8 @@ def main():
             logger.error(f"Camera cleanup error: {e}")
         
         # Quit pygame
+        if startup_thread is not None:
+            startup_thread.join()
         pygame.quit()
         sys.exit(0)
 
