@@ -3,6 +3,7 @@ import math
 import random
 import threading
 import time
+from pathlib import Path
 
 EXPRESSIONS = ("neutral", "curious", "smirking", "eye-roll")
 EYE_ROLL_SECONDS = 1.8
@@ -34,6 +35,8 @@ class FaceAnimator:
         self._rng = rng or random.Random()
         self._lock = threading.Lock()
         self._override = [None, None]
+        self._brow_override = [None, None]
+        self._brows = [0.0, 0.0]
         self._expression = "neutral"
         self._expression_started = now if now is not None else time.monotonic()
         self._idle = (0.0, 0.0)
@@ -58,6 +61,29 @@ class FaceAnimator:
         with self._lock:
             for i in ((0, 1) if eye == "both" else (0,) if eye == "left" else (1,)):
                 self._override[i] = None
+
+    def set_brow(self, amount, eye="both"):
+        """Set independent brow lift from -1 (lowered) to 1 (raised)."""
+        amount = float(amount)
+        if not math.isfinite(amount):
+            raise ValueError("Brow lift must be finite")
+        if eye not in ("left", "right", "both"):
+            raise ValueError("eye must be 'left', 'right', or 'both'")
+        with self._lock:
+            for i in ((0, 1) if eye == "both" else (0,) if eye == "left" else (1,)):
+                self._brow_override[i] = max(-1.0, min(1.0, amount))
+
+    def clear_brow(self, eye="both"):
+        """Return one or both brows to the current expression."""
+        if eye not in ("left", "right", "both"):
+            raise ValueError("eye must be 'left', 'right', or 'both'")
+        with self._lock:
+            for i in ((0, 1) if eye == "both" else (0,) if eye == "left" else (1,)):
+                self._brow_override[i] = None
+
+    def get_brows(self):
+        with self._lock:
+            return tuple(self._brows)
 
     def set_expression(self, expression, now=None):
         """Set a named expression; eye-roll runs once then yields to gaze control.
@@ -87,6 +113,13 @@ class FaceAnimator:
         with self._lock:
             targets = [value if value is not None else self._idle for value in self._override]
             expression, started = self._expression, self._expression_started
+            brow_poses = {"neutral": (0.0, 0.12), "curious": (-0.1, 0.85),
+                          "smirking": (-0.15, 0.5), "eye-roll": (0.25, 0.65)}
+            brow_targets = [value if value is not None else brow_poses[expression][i]
+                            for i, value in enumerate(self._brow_override)]
+            brow_blend = 1.0 - math.exp(-5.0 * dt)
+            self._brows = [value + (target - value) * brow_blend
+                           for value, target in zip(self._brows, brow_targets)]
         # A brief, smooth arc takes precedence over gaze during the gesture only;
         # stored independent targets are restored afterwards.
         phase = (now - started) / EYE_ROLL_SECONDS
@@ -116,78 +149,82 @@ def face_layout(width, height):
     return (width - 1000 * scale) / 2, (height - 600 * scale) / 2, scale
 
 
-def pupil_offset(gaze, rx, ry, radius):
-    """Keep the entire circular pupil safely inside its elliptical eye."""
-    x, y = clamp_gaze(*gaze)
-    return x * max(0, rx - radius) * 0.70, y * max(0, ry - radius) * 0.70
+class FaceArtCache:
+    """Load and scale layers once per display size or brightness change."""
+    def __init__(self):
+        self.key = None
+        self.assets = {}
+        self.sources = None
+        self.eye_work = None
+
+    def prepare(self, pygame, scale, brightness):
+        # Pixel dimensions and integer brightness keep the cache stable per frame.
+        key = (round(1000 * scale), round(600 * scale), round(brightness * 255))
+        if key == self.key:
+            return
+        art_dir = Path(__file__).with_name("face_art")
+        names = ["plate", "socket", "iris", "brow"]
+        names += [f"{kind}_{i}" for kind in ("mask", "lid") for i in range(11)]
+        names += [f"mouth_{pose}_{state}" for pose in ("neutral", "smirking")
+                  for state in ("open", "closed")]
+        if self.sources is None:
+            self.sources = {name: pygame.image.load(str(art_dir / (name + ".png")))
+                            for name in names}
+        assets = {}
+        for name in names:
+            source = self.sources[name]
+            size = (max(1, round(source.get_width() * scale)),
+                    max(1, round(source.get_height() * scale)))
+            layer = pygame.transform.smoothscale(source, size)
+            if not name.startswith("mask_"):
+                value = key[2]
+                layer.fill((value, value, value, 255), special_flags=pygame.BLEND_RGBA_MULT)
+            assets[name] = layer
+        # Mirrored masks, lid highlights, and brow retain independent movement.
+        for name in ["brow", "socket"] + [f"{kind}_{i}" for kind in ("mask", "lid") for i in range(11)]:
+            assets[name + "_right"] = pygame.transform.flip(assets[name], True, False)
+        self.assets = assets
+        self.eye_work = pygame.Surface(assets["socket"].get_size(), pygame.SRCALPHA)
+        self.key = key
+
+
+_face_art_cache = FaceArtCache()
 
 
 def draw_face(surface, animator, mouth_open=False, brightness=1.0, now=None):
-    """Draw directly to a Pygame surface; no image or per-frame full-screen buffer."""
+    """Composite cached artwork; only the small eye workspace changes per frame."""
     import pygame
     width, height = surface.get_size()
     ox, oy, scale = face_layout(width, height)
     if scale <= 0:
         return
     brightness = max(0.0, min(1.0, brightness))
-    def color(rgb):
-        return tuple(int(v * brightness) for v in rgb)
-    def rect(x, y, w, h):
-        return pygame.Rect(round(ox + x * scale), round(oy + y * scale),
-                           max(1, round(w * scale)), max(1, round(h * scale)))
+    _face_art_cache.prepare(pygame, scale, brightness)
+    art = _face_art_cache.assets
+    work = _face_art_cache.eye_work
     def point(x, y):
-        return (round(ox + x * scale), round(oy + y * scale))
-    def line_width(value):
-        return max(1, round(value * scale))
+        return round(ox + x * scale), round(oy + y * scale)
 
-    surface.fill(color((3, 11, 18)))
+    surface.fill((0, 0, 0))
+    surface.blit(art["plate"], point(0, 0))
     left, right, openness = animator.update(now)
     expression = animator.get_expression()
-    # Flat, nested strokes suggest a glow without blur, layers, or large buffers.
-    pygame.draw.rect(surface, color((8, 29, 38)), rect(166, 80, 668, 426),
-                     line_width(8), border_radius=line_width(100))
-    pygame.draw.rect(surface, color((23, 63, 73)), rect(172, 86, 656, 414),
-                     line_width(2), border_radius=line_width(95))
-
-    # Raised/angled brows provide expression even when the mouth is speaking.
-    brows = {
-        "neutral": (((300, 139), (350, 130), (400, 139)),
-                    ((600, 139), (650, 130), (700, 139))),
-        "curious": (((300, 139), (350, 130), (400, 137)),
-                    ((600, 127), (650, 110), (700, 117))),
-        "smirking": (((300, 140), (350, 134), (400, 140)),
-                     ((600, 133), (650, 119), (700, 125))),
-        "eye-roll": (((300, 137), (350, 128), (400, 132)),
-                     ((600, 132), (650, 121), (700, 128))),
-    }
-    for brow in brows[expression]:
-        points = [point(*p) for p in brow]
-        pygame.draw.lines(surface, color((13, 67, 80)), False, points, line_width(13))
-        pygame.draw.lines(surface, color((94, 196, 211)), False, points, line_width(5))
-
-    for cx, gaze in ((350, left), (650, right)):
-        eye_h = max(8, 210 * openness)
-        eye_y = 260 - eye_h / 2
-        pygame.draw.ellipse(surface, color((9, 48, 59)), rect(cx - 72, eye_y - 11, 144, eye_h + 22))
-        pygame.draw.ellipse(surface, color((30, 105, 119)), rect(cx - 66, eye_y - 5, 132, eye_h + 10))
-        pygame.draw.ellipse(surface, color((137, 224, 237)), rect(cx - 60, eye_y, 120, eye_h))
-        # Pupils disappear behind the lids during a blink, never protruding.
-        if openness > 0.90:
-            dx, dy = pupil_offset(gaze, 60, 105, 24)
-            px, py = cx + dx, 260 + dy
-            pygame.draw.circle(surface, color((7, 42, 52)), point(px, py), line_width(24))
-            pygame.draw.circle(surface, color((206, 251, 252)), point(px - 7, py - 8), line_width(5))
-    if mouth_open:
-        # The audio gate always wins over a closed expression mouth.
-        pygame.draw.ellipse(surface, color((24, 81, 95)), rect(410, 394, 180, 62))
-        pygame.draw.ellipse(surface, color((42, 141, 155)), rect(416, 399, 168, 52))
-        pygame.draw.ellipse(surface, color((139, 228, 237)), rect(425, 402, 150, 37))
-    else:
-        mouth = ((431, 418), (457, 426), (491, 429), (528, 425), (569, 412)) if expression == "smirking" else (
-            (431, 422), (465, 425), (500, 426), (535, 425), (569, 422))
-        points = [point(*p) for p in mouth]
-        pygame.draw.lines(surface, color((13, 67, 80)), False, points, line_width(17))
-        pygame.draw.lines(surface, color((139, 228, 237)), False, points, line_width(7))
+    brows = animator.get_brows()
+    frame = max(0, min(10, round(openness * 10)))
+    for index, (eye_x, gaze) in enumerate(((120, left), (560, right))):
+        suffix = "_right" if index else ""
+        work.fill((0, 0, 0, 0))
+        work.blit(art["socket" + suffix], (0, 0))
+        gx, gy = clamp_gaze(*gaze)
+        work.blit(art["iris"], (round((86 + gx * 22) * scale),
+                                round((26 + gy * 12) * scale)))
+        work.blit(art[f"mask_{frame}" + suffix], (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        surface.blit(work, point(eye_x, 180))
+        surface.blit(art[f"lid_{frame}" + suffix], point(eye_x, 180))
+        surface.blit(art["brow" + suffix], point(eye_x + 10, 90 - brows[index] * 25))
+    pose = "smirking" if expression == "smirking" else "neutral"
+    speech = "open" if mouth_open else "closed"
+    surface.blit(art[f"mouth_{pose}_{speech}"], point(360, 428))
 
 
 # Shared by either entry point and any future tracking integration.

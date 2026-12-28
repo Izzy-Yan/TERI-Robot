@@ -87,7 +87,7 @@ On exit, both active entry points stop accepting wake words and wait for an acti
 
 ### Speech-driven mouth animation
 
-TERI’s procedural mouth retains the existing speech animation: decoded gTTS
+TERI’s layered mouth retains the existing speech animation: decoded gTTS
 sound is measured in 40 ms windows before playback, and the mouth closes for
 quiet portions and at the end. This is volume-based, not phoneme lip-sync;
 mixer/display latency and quiet speech can affect timing.
@@ -109,14 +109,16 @@ Run the hardware-free checks from the repository root with:
 python -m unittest discover -s tests
 ```
 
-### Procedural face preview and gaze
+### Layered face preview and gaze
 
-The face keeps TERI’s cyan eyes and mouth on a dark background, with a subtle
-bezel, layered cyan accents, expressive brows, independent pupils, occasional
-blinks, and small idle gaze shifts. Pygame draws simple shapes directly at
-display size at 30 FPS, with a centered,
-aspect-preserving layout and sleep brightness. Existing face images remain in
-the repository but are no longer used by the active face displays.
+The face uses pre-rendered cyan and dark artwork for the faceplate, irises,
+eyelids, brows, and mouth. Each pupil, brow, lid and the mouth can move
+independently. Pygame loads the PNGs once and caches scaled, brightness-adjusted
+layers until the display size or sleep brightness changes. Eleven cached lid
+and mask frames animate blinks; only a small eye surface is composited each
+frame. No live blur, camera tracking, or new runtime package is needed. The
+original `open.png` and `closed.png` remain in the repository but are not used
+by the active face displays.
 
 On the Pi (or another machine with Pygame installed), run this without robot
 hardware, a microphone, gTTS, or network access:
@@ -150,6 +152,8 @@ face_animator.set_gaze(-0.4, 0.1, eye="left")
 face_animator.clear_gaze()  # resume idle for both eyes
 face_animator.set_expression("curious")  # neutral, curious, smirking, eye-roll
 face_animator.set_expression("smirking")
+face_animator.set_brow(0.7, eye="right")  # -1 lowered to 1 raised
+face_animator.clear_brow(eye="right")      # return to expression pose
 ```
 
 Coordinates are normalized, with negative x to the left and negative y up;
@@ -159,5 +163,14 @@ is connected or implemented. Expression selection is also manual: conversations
 do not currently choose expressions. The one-shot `eye-roll` temporarily controls
 both pupils, then returns them to their stored targets; switch to another
 expression and back to replay it. Speech still controls the open mouth in every
-expression, while brows remain expressive. The glow uses a few layered shapes,
-not a blur or per-frame full-screen effect.
+expression, while brows remain expressive. The glow is baked into the artwork,
+so there is no live blur.
+
+`TERI/face_preview.png` shows the smirking pose. It is rendered by
+`python TERI/render_face_still.py` using the same layer compositor with a Pillow
+adapter; Pygame/SDL compositing and scaling may look slightly different. The
+optional `python TERI/create_face_art.py` rebuilds the artwork with Pillow;
+neither script is needed on the robot. These are stylized layers rather than
+the reference’s fully rendered 3D surfaces, and blinks use 11 discrete poses.
+The actual Pi frame rate, memory use, and appearance need verification on the
+target display.

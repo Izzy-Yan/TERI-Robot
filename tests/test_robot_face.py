@@ -1,5 +1,6 @@
 """Hardware-independent face motion and drawing tests."""
 import math
+import importlib.util
 from pathlib import Path
 import random
 import sys
@@ -8,8 +9,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'TERI'))
-from robot_face import (FaceAnimator, clamp_gaze, draw_face, face_layout,
-                        preview_expression, pupil_offset)
+from robot_face import (FaceAnimator, FaceArtCache, clamp_gaze, draw_face,
+                        face_layout, preview_expression)
 
 
 class FaceTests(unittest.TestCase):
@@ -39,6 +40,24 @@ class FaceTests(unittest.TestCase):
         self.assertEqual(face.update(1)[2], 1)
         self.assertLess(face.update(1.1)[2], 0.1)
         self.assertEqual(face.update(1.21)[2], 1)
+
+    def test_brows_are_independently_controlled_and_release_to_expression(self):
+        face = FaceAnimator(rng=random.Random(2), now=0)
+        face.set_brow(1, 'left')
+        face.set_brow(-1, 'right')
+        face.update(0.2)
+        left, right = face.get_brows()
+        self.assertGreater(left, 0)
+        self.assertLess(right, 0)
+        face.clear_brow('left')
+        face.update(0.4)
+        left2, right2 = face.get_brows()
+        self.assertLess(left2, left)
+        self.assertLess(right2, right)
+        with self.assertRaises(ValueError):
+            face.set_brow(float('nan'))
+        with self.assertRaises(ValueError):
+            face.clear_brow('middle')
 
     def test_preview_cycles_without_input(self):
         self.assertEqual([preview_expression(t) for t in (0, 4, 8, 12, 16)],
@@ -75,58 +94,87 @@ class FaceTests(unittest.TestCase):
         self.assertLess(samples[0][1], 0)
         self.assertLess(samples[1][1], 0)
 
-    def test_pupils_remain_in_ellipses(self):
-        # Triangle inequality bounds the pupil circle within the eye ellipse.
-        for angle in range(360):
-            gaze = (math.cos(math.radians(angle)), math.sin(math.radians(angle)))
-            dx, dy = pupil_offset(gaze, 60, 105, 24)
-            for a in range(0, 360, 5):
-                x = dx + 24 * math.cos(math.radians(a))
-                y = dy + 24 * math.sin(math.radians(a))
-                self.assertLessEqual((x / 60) ** 2 + (y / 105) ** 2, 1)
-
     def test_layout_preserves_proportions(self):
         self.assertEqual(face_layout(1000, 600), (0, 0, 1))
         self.assertEqual(face_layout(2000, 600), (500, 0, 1))
         self.assertEqual(face_layout(1000, 1200), (0, 300, 1))
 
-    def test_render_uses_speech_pose_and_blink(self):
-        draw = types.SimpleNamespace(rect=Mock(), ellipse=Mock(), circle=Mock(), lines=Mock())
-        pygame = types.SimpleNamespace(draw=draw, Rect=lambda *args: args)
+    def test_render_selects_independent_gaze_blink_and_audio_layers(self):
+        import robot_face
+        keys = ['plate', 'socket', 'socket_right', 'iris', 'brow', 'brow_right',
+                'mask_2', 'mask_2_right', 'lid_2', 'lid_2_right',
+                'mouth_smirking_open']
+        cache = Mock()
+        cache.assets = {key: key for key in keys}
+        cache.eye_work = Mock()
         surface = Mock()
         surface.get_size.return_value = (1000, 600)
         animator = Mock()
-        animator.update.return_value = ((0, 0), (0, 0), 1)
-        animator.get_expression.return_value = 'neutral'
-        with patch.dict(sys.modules, {'pygame': pygame}):
-            draw_face(surface, animator, mouth_open=False)
-            closed_lines = draw.lines.call_count
-            draw.lines.reset_mock()
-            draw_face(surface, animator, mouth_open=True)
-            self.assertEqual(closed_lines, draw.lines.call_count + 2)
-            self.assertGreaterEqual(draw.ellipse.call_count, 10)
-            draw.circle.reset_mock()
-            animator.update.return_value = ((0, 0), (0, 0), 0.05)
-            draw_face(surface, animator, mouth_open=True)
-            draw.circle.assert_not_called()
-
-    def test_smirk_is_asymmetric_and_speech_overrides_it(self):
-        draw = types.SimpleNamespace(rect=Mock(), ellipse=Mock(), circle=Mock(), lines=Mock())
-        pygame = types.SimpleNamespace(draw=draw, Rect=lambda *args: args)
-        surface = Mock()
-        surface.get_size.return_value = (1000, 600)
-        animator = Mock()
-        animator.update.return_value = ((0, 0), (0, 0), 1)
+        animator.update.return_value = ((-1, 0), (1, 0), 0.2)
         animator.get_expression.return_value = 'smirking'
-        with patch.dict(sys.modules, {'pygame': pygame}):
-            draw_face(surface, animator, mouth_open=False)
-            mouth_points = draw.lines.call_args.args[3]
-            self.assertNotEqual(mouth_points[0][1], mouth_points[-1][1])
-            draw.lines.reset_mock()
-            draw.ellipse.reset_mock()
+        animator.get_brows.return_value = (0, 0.5)
+        pygame = types.SimpleNamespace(BLEND_RGBA_MULT=1)
+        with patch.dict(sys.modules, {'pygame': pygame}), patch.object(robot_face, '_face_art_cache', cache):
             draw_face(surface, animator, mouth_open=True)
-            self.assertEqual(draw.lines.call_count, 4)  # eyebrows, not a closed mouth
-            self.assertEqual(draw.ellipse.call_count, 9)  # eyes plus open mouth
+        surface.blit.assert_any_call('mouth_smirking_open', (360, 428))
+        surface.blit.assert_any_call('brow', (130, 90))
+        surface.blit.assert_any_call('brow_right', (570, 78))
+        cache.eye_work.blit.assert_any_call('iris', (64, 26))
+        cache.eye_work.blit.assert_any_call('iris', (108, 26))
+        cache.eye_work.blit.assert_any_call('mask_2', (0, 0), special_flags=1)
+        cache.eye_work.blit.assert_any_call('mask_2_right', (0, 0), special_flags=1)
+
+    def test_cache_reuses_scaled_art_until_scale_or_brightness_changes(self):
+        class Layer:
+            def get_width(self): return 100
+            def get_height(self): return 50
+            def get_size(self): return (100, 50)
+            def fill(self, *args, **kwargs): pass
+        pygame = types.SimpleNamespace(
+            image=types.SimpleNamespace(load=Mock(side_effect=lambda path: Layer())),
+            transform=types.SimpleNamespace(smoothscale=Mock(side_effect=lambda source, size: Layer()),
+                                            flip=Mock(side_effect=lambda source, x, y: Layer())),
+            Surface=Mock(side_effect=lambda *args: Layer()), SRCALPHA=1, BLEND_RGBA_MULT=2)
+        cache = FaceArtCache()
+        cache.prepare(pygame, 1, 1)
+        calls = pygame.image.load.call_count
+        self.assertGreater(calls, 20)
+        cache.prepare(pygame, 1, 1)
+        self.assertEqual(pygame.image.load.call_count, calls)
+        cache.prepare(pygame, 1, 0.4)
+        self.assertEqual(pygame.image.load.call_count, calls)
+        self.assertEqual(pygame.transform.smoothscale.call_count, 2 * calls)
+
+    @unittest.skipUnless(importlib.util.find_spec('PIL'), 'Pillow is not installed')
+    def test_layer_masks_keep_iris_inside_eye_and_blink(self):
+        from PIL import Image
+        art = Path(__file__).resolve().parents[1] / 'TERI' / 'face_art'
+        open_mask = Image.open(art / 'mask_10.png').getchannel('A')
+        closed_mask = Image.open(art / 'mask_0.png').getchannel('A')
+        self.assertGreater(open_mask.getpixel((160, 100)), 200)
+        self.assertEqual(open_mask.getpixel((0, 0)), 0)
+        self.assertLess(sum(closed_mask.histogram()[1:]), sum(open_mask.histogram()[1:]) // 10)
+        visible = []
+        for frame in range(11):
+            with Image.open(art / f'mask_{frame}.png') as image:
+                visible.append(sum(image.getchannel('A').histogram()[1:]))
+        self.assertEqual(visible, sorted(visible))
+        for name in ('iris.png', 'brow.png', 'mouth_smirking_open.png'):
+            self.assertTrue((art / name).is_file())
+
+    @unittest.skipUnless(importlib.util.find_spec('pygame'), 'Pygame is not installed')
+    def test_real_pygame_surface_renders_blink_and_speech(self):
+        import pygame
+        surface = pygame.Surface((1000, 600))
+        animator = Mock()
+        animator.get_expression.return_value = 'smirking'
+        animator.get_brows.return_value = (0, 0.5)
+        animator.update.return_value = ((1, 0), (-1, 0), 1)
+        draw_face(surface, animator, mouth_open=False)
+        opened = pygame.image.tostring(surface, 'RGBA')
+        animator.update.return_value = ((1, 0), (-1, 0), 0)
+        draw_face(surface, animator, mouth_open=True)
+        self.assertNotEqual(opened, pygame.image.tostring(surface, 'RGBA'))
 
 
 if __name__ == '__main__':
