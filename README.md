@@ -112,8 +112,9 @@ python -m unittest discover -s tests
 ### Procedural face preview and gaze
 
 The face keeps TERI’s cyan eyes and mouth on a dark background, with a subtle
-bezel, independent pupils, occasional blinks, and small idle gaze shifts.
-Pygame draws simple shapes directly at display size at 30 FPS, with a centered,
+bezel, layered cyan accents, expressive brows, independent pupils, occasional
+blinks, and small idle gaze shifts. Pygame draws simple shapes directly at
+display size at 30 FPS, with a centered,
 aspect-preserving layout and sleep brightness. Existing face images remain in
 the repository but are no longer used by the active face displays.
 
@@ -125,6 +126,10 @@ source ~/teri_env/bin/activate
 cd ~/TERI-Robot/TERI
 python preview_face.py
 ```
+
+The preview automatically cycles every four seconds through neutral, curious,
+smirking, and eye-roll expressions; the current expression appears in the
+window title. The eye roll runs once and then returns to the gaze target.
 
 Use arrow keys to move the gaze; `1`, `2`, and `3` select the left eye, right
 eye, or both. Press `R` to restore idle motion, space to toggle the mouth, and
@@ -143,9 +148,16 @@ from robot_face import face_animator
 face_animator.set_gaze(0.5, -0.2, eye="both")  # left, right, or both
 face_animator.set_gaze(-0.4, 0.1, eye="left")
 face_animator.clear_gaze()  # resume idle for both eyes
+face_animator.set_expression("curious")  # neutral, curious, smirking, eye-roll
+face_animator.set_expression("smirking")
 ```
 
 Coordinates are normalized, with negative x to the left and negative y up;
 out-of-range vectors are clamped. The calls are thread-safe and gaze eases to
 the target. `clear_gaze(eye="left")` releases just one eye. No camera tracking
-is connected or implemented.
+is connected or implemented. Expression selection is also manual: conversations
+do not currently choose expressions. The one-shot `eye-roll` temporarily controls
+both pupils, then returns them to their stored targets; switch to another
+expression and back to replay it. Speech still controls the open mouth in every
+expression, while brows remain expressive. The glow uses a few layered shapes,
+not a blur or per-frame full-screen effect.

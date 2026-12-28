@@ -3,7 +3,7 @@ import argparse
 import time
 
 import pygame
-from robot_face import FaceAnimator, draw_face
+from robot_face import FaceAnimator, draw_face, preview_expression
 from speech_animation import mouth_open, mouth_timeline
 
 
@@ -19,6 +19,8 @@ def main():
     gaze_x = gaze_y = 0.0
     selected = 'both'
     manual_mouth = False
+    preview_started = time.monotonic()
+    current_expression = None
     timeline = []
     channel = None
     started = 0.0
@@ -50,6 +52,13 @@ def main():
                     gaze_x = max(-1, min(1, gaze_x))
                     gaze_y = max(-1, min(1, gaze_y))
                     animator.set_gaze(gaze_x, gaze_y, eye=selected)
+        # Four seconds per expression, including the one-shot eye roll.
+        expression = preview_expression(time.monotonic() - preview_started)
+        if expression != current_expression:
+            animator.set_expression(expression)
+            current_expression = expression
+            pygame.display.set_caption(
+                f'TERI preview: {expression} | arrows: gaze, 1/2/3: eye, R: idle, space: mouth, Esc: quit')
         speaking = bool(channel and channel.get_busy() and mouth_open(timeline, time.monotonic() - started))
         draw_face(screen, animator, speaking if args.audio else manual_mouth)
         pygame.display.flip()
