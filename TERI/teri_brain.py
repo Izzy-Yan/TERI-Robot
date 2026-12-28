@@ -8,7 +8,6 @@ import pygame
 import cv2
 import numpy as np
 import random
-import os
 
 # Configure logging
 logging.basicConfig(
@@ -24,6 +23,7 @@ try:
     from motor_control import init_motor_control, cleanup as motor_cleanup, move_forward, move_backward, turn_left, turn_right
     from audio_module import get_audio_stream, shutdown_audio_stream, stop_audio_worker, wakeword_detected, reset_wakeword, listen_for_command
     import tts_module
+    from robot_face import face_animator, draw_face
     from commands import handle_command
     import face_module
     from temporal_memory import temporal_memory
@@ -67,10 +67,6 @@ SPEECH_RATE = 2.5  # Words per second for your TTS system
 SLEEP_BRIGHTNESS_MULTIPLIER = 0.4  # 40% brightness in sleep mode (60% dimmed)
 NORMAL_BRIGHTNESS_MULTIPLIER = 1.0  # 100% brightness when awake
 
-# Image paths
-CLOSED_MOUTH_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "closed.png")
-OPEN_MOUTH_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "open.png")
-
 # ============= Global State =============
 class State:
     """Container for global state variables to avoid cluttering global namespace"""
@@ -102,12 +98,6 @@ class State:
         self.last_recognition = None
         self.recognition_time = 0
         
-        # Face images (will be loaded during initialization)
-        self.closed_mouth_img = None
-        self.open_mouth_img = None
-        self.closed_mouth_scaled = None
-        self.open_mouth_scaled = None
-
         # Hold / continuous movement support
         self.hold_direction = None  # "forward"|"backward"|"left"|"right"|None
         self.last_move_times = {
@@ -148,45 +138,7 @@ def speak_with_mouth_sync(text):
     # This now just calls tts_module.speak which handles callbacks
     tts_module.speak(text)
 
-# ============= Image Loading Functions =============
-def load_face_images():
-    """Load and prepare the face images"""
-    try:
-        # Check if image files exist
-        if not os.path.exists(CLOSED_MOUTH_IMAGE):
-            logger.error(f"Closed mouth image not found: {CLOSED_MOUTH_IMAGE}")
-            return False
-        if not os.path.exists(OPEN_MOUTH_IMAGE):
-            logger.error(f"Open mouth image not found: {OPEN_MOUTH_IMAGE}")
-            return False
-        
-        # Load images
-        state.closed_mouth_img = pygame.image.load(CLOSED_MOUTH_IMAGE)
-        state.open_mouth_img = pygame.image.load(OPEN_MOUTH_IMAGE)
-        
-        logger.info("Face images loaded successfully")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to load face images: {e}")
-        return False
-
-def scale_face_images(width, height):
-    """Scale face images to fit the screen"""
-    try:
-        if state.closed_mouth_img is None or state.open_mouth_img is None:
-            return False
-        
-        # Scale images to full screen
-        state.closed_mouth_scaled = pygame.transform.scale(state.closed_mouth_img, (width, height))
-        state.open_mouth_scaled = pygame.transform.scale(state.open_mouth_img, (width, height))
-        
-        logger.info(f"Face images scaled to {width}x{height}")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to scale face images: {e}")
-        return False
-
-# ============= Sleep Mode Functions =============
+# ============= Sleep Brightness =============
 def apply_sleep_brightness(surface):
     """Apply sleep mode brightness to a surface"""
     if sleep_mode.is_sleeping:
@@ -220,13 +172,6 @@ def initialize_ui():
         
         # Hide mouse cursor while keeping touch functionality
         pygame.mouse.set_visible(False)
-        
-        # Load face images
-        if not load_face_images():
-            logger.warning("Failed to load face images, face mode will show placeholder")
-        else:
-            # Scale images to screen size
-            scale_face_images(width, height)
         
         # Create buttons
         exit_button = pygame.Rect(
@@ -421,30 +366,9 @@ def draw_buttons(window, exit_button, mode_button):
                    (mode_button.centerx, mode_button.centery + 5), 2)
 
 def draw_face_display(window, width, height):
-    """Draw the face display using images"""
-    # Check if images are loaded
-    if state.closed_mouth_scaled is None or state.open_mouth_scaled is None:
-        # Show placeholder if images not loaded
-        window.fill((0, 0, 0))
-        brightness = get_current_brightness()
-        font = pygame.font.Font(None, UI_FONT_SIZE)
-        text_color = (int(255 * brightness), int(255 * brightness), int(255 * brightness))
-        text = font.render("Face images not loaded", True, text_color)
-        window.blit(text, (width // 2 - text.get_width() // 2, height // 2))
-        return
-    
-    # Display the appropriate image based on mouth state
-    if state.mouth_state == "open":
-        face_surface = state.open_mouth_scaled.copy()
-    else:
-        face_surface = state.closed_mouth_scaled.copy()
-    
-    # Apply sleep mode brightness
-    if sleep_mode.is_sleeping:
-        face_surface = apply_sleep_brightness(face_surface)
-    
-    window.blit(face_surface, (0, 0))
-    
+    """Draw the procedural face and existing status indicators."""
+    draw_face(window, face_animator, state.mouth_state == "open", get_current_brightness())
+
     # Draw thinking dots if processing
     if state.is_thinking:
         draw_thinking_dots(window, width, height)

@@ -87,13 +87,10 @@ On exit, both active entry points stop accepting wake words and wait for an acti
 
 ### Speech-driven mouth animation
 
-TERI uses its existing `open.png` and `closed.png` poses. The decoded gTTS
-sound is measured in 40 ms windows before playback; the display follows those
-levels and closes for quiet portions and at the end. This is volume-based, not
-phoneme lip-sync, and mixer/display latency and quiet speech can affect timing.
-The two images cannot show intermediate mouth shapes. For a smoother result,
-provide matching half-open and other mouth-shape artwork with the same canvas,
-eyes, colors, and alignment as the existing 1360 × 588 images.
+TERI’s procedural mouth retains the existing speech animation: decoded gTTS
+sound is measured in 40 ms windows before playback, and the mouth closes for
+quiet portions and at the end. This is volume-based, not phoneme lip-sync;
+mixer/display latency and quiet speech can affect timing.
 
 On the Pi, launch TERI using the normal instructions above, then watch the
 startup announcement and ask a question that produces a longer response. Listen
@@ -111,3 +108,44 @@ Run the hardware-free checks from the repository root with:
 ```bash
 python -m unittest discover -s tests
 ```
+
+### Procedural face preview and gaze
+
+The face keeps TERI’s cyan eyes and mouth on a dark background, with a subtle
+bezel, independent pupils, occasional blinks, and small idle gaze shifts.
+Pygame draws simple shapes directly at display size at 30 FPS, with a centered,
+aspect-preserving layout and sleep brightness. Existing face images remain in
+the repository but are no longer used by the active face displays.
+
+On the Pi (or another machine with Pygame installed), run this without robot
+hardware, a microphone, gTTS, or network access:
+
+```bash
+source ~/teri_env/bin/activate
+cd ~/TERI-Robot/TERI
+python preview_face.py
+```
+
+Use arrow keys to move the gaze; `1`, `2`, and `3` select the left eye, right
+eye, or both. Press `R` to restore idle motion, space to toggle the mouth, and
+Escape to quit. Resize the window to check scaling. To play a local sound and
+preview its audio-driven mouth, use `python preview_face.py --audio /path/to/voice.wav`
+(or another format supported by the installed Pygame mixer). With `--audio`,
+the mouth follows the sound instead of the space key. The preview does not
+need a wake word or Groq. Test the full robot separately with the normal launch
+instructions, including speaking, pauses, sleep brightness, mode controls,
+listening, and thinking indicators.
+
+A future tracking worker can use the shared controller without touching Pygame:
+
+```python
+from robot_face import face_animator
+face_animator.set_gaze(0.5, -0.2, eye="both")  # left, right, or both
+face_animator.set_gaze(-0.4, 0.1, eye="left")
+face_animator.clear_gaze()  # resume idle for both eyes
+```
+
+Coordinates are normalized, with negative x to the left and negative y up;
+out-of-range vectors are clamped. The calls are thread-safe and gaze eases to
+the target. `clear_gaze(eye="left")` releases just one eye. No camera tracking
+is connected or implemented.

@@ -8,7 +8,6 @@ import pygame
 import cv2
 import numpy as np
 import random
-import os
 
 # Configure logging
 logging.basicConfig(
@@ -24,6 +23,7 @@ try:
     from motor_control import init_motor_control, cleanup as motor_cleanup, move_forward, move_backward, turn_left, turn_right
     from audio_module import get_audio_stream, shutdown_audio_stream, stop_audio_worker, wakeword_detected, reset_wakeword, listen_for_command_fast
     import tts_module
+    from robot_face import face_animator, draw_face
     from commands import handle_command
     import face_module
     from temporal_memory import temporal_memory
@@ -52,8 +52,6 @@ SPEECH_RATE = 3.0
 SLEEP_BRIGHTNESS_MULTIPLIER = 0.4
 NORMAL_BRIGHTNESS_MULTIPLIER = 1.0
 
-CLOSED_MOUTH_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "closed.png")
-OPEN_MOUTH_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "open.png")
 
 # Global State
 class State:
@@ -78,10 +76,6 @@ class State:
         self.last_recognition = None
         self.recognition_time = 0
         
-        self.closed_mouth_img = None
-        self.open_mouth_img = None
-        self.closed_mouth_scaled = None
-        self.open_mouth_scaled = None
 
         self.hold_direction = None
         self.last_move_times = {
@@ -179,42 +173,7 @@ def wait_for_speech_threads():
             if thread.is_alive():
                 logger.warning("Waiting for speech output to finish")
 
-# Image Loading
-def load_face_images():
-    """Load and prepare the face images"""
-    try:
-        if not os.path.exists(CLOSED_MOUTH_IMAGE):
-            logger.error(f"Closed mouth image not found: {CLOSED_MOUTH_IMAGE}")
-            return False
-        if not os.path.exists(OPEN_MOUTH_IMAGE):
-            logger.error(f"Open mouth image not found: {OPEN_MOUTH_IMAGE}")
-            return False
-        
-        state.closed_mouth_img = pygame.image.load(CLOSED_MOUTH_IMAGE)
-        state.open_mouth_img = pygame.image.load(OPEN_MOUTH_IMAGE)
-        
-        logger.info("Face images loaded successfully")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to load face images: {e}")
-        return False
-
-def scale_face_images(width, height):
-    """Scale face images to fit the screen"""
-    try:
-        if state.closed_mouth_img is None or state.open_mouth_img is None:
-            return False
-        
-        state.closed_mouth_scaled = pygame.transform.scale(state.closed_mouth_img, (width, height))
-        state.open_mouth_scaled = pygame.transform.scale(state.open_mouth_img, (width, height))
-        
-        logger.info(f"Face images scaled to {width}x{height}")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to scale face images: {e}")
-        return False
-
-# Sleep Mode Functions
+# Sleep Brightness
 def apply_sleep_brightness(surface):
     """Apply sleep mode brightness to a surface"""
     if sleep_mode.is_sleeping:
@@ -241,11 +200,6 @@ def initialize_ui():
         window = pygame.display.set_mode((width, height), pygame.FULLSCREEN)
         pygame.display.set_caption("Teri Robot Interface")
         pygame.mouse.set_visible(False)
-        
-        if not load_face_images():
-            logger.warning("Failed to load face images")
-        else:
-            scale_face_images(width, height)
         
         exit_button = pygame.Rect(width - BUTTON_SIZE - UI_MARGIN, UI_MARGIN, BUTTON_SIZE, BUTTON_SIZE)
         mode_button = pygame.Rect(width - 2 * BUTTON_SIZE - 2 * UI_MARGIN, UI_MARGIN, BUTTON_SIZE, BUTTON_SIZE)
@@ -298,20 +252,9 @@ def draw_buttons(window, exit_button, mode_button):
                      (mode_button.centerx, mode_button.centery), 10, 2)
 
 def draw_face_display(window, width, height):
-    """Draw the face display"""
-    if state.closed_mouth_scaled is None or state.open_mouth_scaled is None:
-        window.fill((0, 0, 0))
-        return
-    
-    if state.mouth_state == "open":
-        face_surface = state.open_mouth_scaled.copy()
-    else:
-        face_surface = state.closed_mouth_scaled.copy()
-    
-    if sleep_mode.is_sleeping:
-        face_surface = apply_sleep_brightness(face_surface)
-    
-    window.blit(face_surface, (0, 0))
+    """Draw the procedural face."""
+    draw_face(window, face_animator, state.mouth_state == "open", get_current_brightness())
+
 
 def draw_video_display(window, width, height):
     """Draw camera feed"""
