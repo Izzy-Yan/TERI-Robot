@@ -1,11 +1,14 @@
 """Bounded wake-word interaction; no hardware or permanent conversation storage."""
 from collections import deque
+import logging
 import re
 
 MAX_EXCHANGES = 3
 MAX_FOLLOWUPS = 3
-LISTEN_TIMEOUT = 4
+INITIAL_LISTEN_TIMEOUT = 4
+FOLLOWUP_LISTEN_TIMEOUT = 10
 MAX_TURN_CHARS = 1200
+logger = logging.getLogger("Teri.Conversation")
 END_PHRASES = re.compile(r"^(?:that(?:'?s| is) all|that(?:'?s| is) it|that will be all|no thanks|no thank you|nothing else|goodbye|bye)(?:[, ]+(?:thanks|thank you))?[.!? ]*$", re.I)
 
 
@@ -38,7 +41,9 @@ def run_session(listen, handle, speak, set_listening, set_thinking, stop_event):
         for turn in range(MAX_FOLLOWUPS + 1):
             if stop_event.is_set():
                 return
-            result = listen(timeout=LISTEN_TIMEOUT, on_listening=set_listening)
+            timeout = INITIAL_LISTEN_TIMEOUT if turn == 0 else FOLLOWUP_LISTEN_TIMEOUT
+            logger.info("Starting %s listening window", "initial" if turn == 0 else "follow-up")
+            result = listen(timeout=timeout, on_listening=set_listening)
             if stop_event.is_set():
                 return
             if result.status == 'unknown':
@@ -48,6 +53,7 @@ def run_session(listen, handle, speak, set_listening, set_thinking, stop_event):
                 speak("I'm having trouble listening right now. Please try again.")
                 return
             if result.status != 'ok' or not result.text:
+                logger.info("Listening window ended without an answer; returning to wake-word mode")
                 return
             command = result.text.strip()
             if is_end_phrase(command):

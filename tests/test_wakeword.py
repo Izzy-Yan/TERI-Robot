@@ -12,6 +12,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "TERI"))
+from conversation_session import run_session
 
 
 def load_audio():
@@ -166,6 +168,129 @@ class WakeWordTests(unittest.TestCase):
                     self.assertLess(events.index(False), events.index('closed'))
                 else:
                     self.assertNotIn(True, events)
+
+    def test_delayed_followup_capture_starts_after_calibration_and_keeps_context(self):
+        audio = load_audio()
+        for name in ('WaitTimeoutError', 'UnknownValueError', 'RequestError'):
+            setattr(audio.sr, name, type(name, (Exception,), {}))
+        clock = [0.0]
+        events = []
+        waits = []
+        delays = iter((0.2, 7.0))  # Second response starts seven seconds after readiness.
+        class Microphone:
+            def __enter__(self):
+                events.append(('open', clock[0]))
+                return object()
+            def __exit__(self, *args):
+                events.append(('close', clock[0]))
+        class Recognizer:
+            def adjust_for_ambient_noise(self, source, duration):
+                events.append(('calibrate', clock[0]))
+                clock[0] += duration
+            def listen(self, source, timeout, phrase_time_limit):
+                waits.append((timeout, phrase_time_limit))
+                events.append(('capture', clock[0]))
+                delay = next(delays)
+                if delay > timeout:
+                    raise audio.sr.WaitTimeoutError()
+                clock[0] += delay
+                return 'first' if len(waits) == 1 else 'second'
+            def recognize_google(self, recording):
+                events.append(('recognize', clock[0]))
+                return {'first': 'hello', 'second': 'my answer'}[recording]
+        audio.sr.Recognizer = Recognizer
+        audio.sr.Microphone = Microphone
+        histories = []
+        def handle(command, history, thinking):
+            histories.append((command, history))
+            events.append(('answer_finished' if len(histories) == 1 else 'handled', clock[0]))
+            return 'What do you think?' if len(histories) == 1 else 'Thanks for answering.'
+        def listening(active):
+            events.append(('ready' if active else 'not_ready', clock[0]))
+        run_session(audio.listen_for_turn, handle, Mock(), listening, Mock(), threading.Event())
+        self.assertEqual(waits, [(4, 10), (10, 10)])
+        self.assertEqual(histories[1], ('my answer', [('hello', 'What do you think?')]))
+        self.assertEqual([name for name, _ in events],
+                         ['open', 'calibrate', 'ready', 'capture', 'not_ready', 'close', 'recognize',
+                          'answer_finished', 'open', 'calibrate', 'ready', 'capture', 'not_ready',
+                          'close', 'recognize', 'handled', 'not_ready'])
+        second_ready = [time for name, time in events if name == 'ready'][1]
+        second_capture = [time for name, time in events if name == 'capture'][1]
+        self.assertEqual(second_ready, second_capture)
+        self.assertEqual([time for name, time in events if name == 'not_ready'][1] - second_ready, 7.0)
+
+    def test_silence_expires_after_full_followup_window_and_clears_readiness(self):
+        audio = load_audio()
+        for name in ('WaitTimeoutError', 'UnknownValueError', 'RequestError'):
+            setattr(audio.sr, name, type(name, (Exception,), {}))
+        clock = [0.0]
+        events = []
+        class Microphone:
+            def __enter__(self): return object()
+            def __exit__(self, *args): events.append(('closed', clock[0]))
+        class Recognizer:
+            calls = 0
+            def adjust_for_ambient_noise(self, source, duration): clock[0] += duration
+            def listen(self, source, timeout, phrase_time_limit):
+                Recognizer.calls += 1
+                if Recognizer.calls == 1:
+                    return b'first'
+                clock[0] += timeout
+                raise audio.sr.WaitTimeoutError()
+            def recognize_google(self, recording): return 'hello'
+        audio.sr.Recognizer = Recognizer
+        audio.sr.Microphone = Microphone
+        handle = Mock(return_value='Would you like more?')
+        def ready(active): events.append(('ready' if active else 'not_ready', clock[0]))
+        run_session(audio.listen_for_turn, handle, Mock(), ready, Mock(), threading.Event())
+        self.assertEqual(handle.call_count, 1)
+        second_ready = [time for event, time in events if event == 'ready'][1]
+        second_not_ready = [time for event, time in events if event == 'not_ready'][1]
+        self.assertAlmostEqual(second_not_ready - second_ready, 10.0)
+        self.assertEqual(events[-1][0], 'not_ready')
+
+    def test_silent_followup_returns_to_wake_listener_in_both_entry_points(self):
+        for entry in ('teri_brain.py', 'main.py'):
+            with self.subTest(entry=entry):
+                tree = ast.parse((ROOT / 'TERI' / entry).read_text())
+                func = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                            and n.name == 'audio_processing_thread')
+                events = []
+                stop = threading.Event()
+                stream = Mock()
+                stream.resume.side_effect = lambda: events.append('wake resume')
+                stream.pause.side_effect = lambda: events.append('wake pause')
+                wake_count = [0]
+                def wake(_stream):
+                    wake_count[0] += 1
+                    events.append('wake detect')
+                    if wake_count[0] == 2:
+                        stop.set()
+                        return False
+                    return True
+                outcomes = iter((types.SimpleNamespace(status='ok', text='hello'),
+                                 types.SimpleNamespace(status='timeout', text=None)))
+                def listen(timeout, on_listening):
+                    events.append(('listen', timeout))
+                    on_listening(True)
+                    on_listening(False)
+                    return next(outcomes)
+                def session(stop_event):
+                    run_session(listen, lambda *args: 'Another question?',
+                                lambda *args, **kwargs: events.append('prompt'),
+                                lambda active: events.append(('ready', active)),
+                                lambda active: None, stop_event)
+                env = {'logger': Mock(), 'wakeword_detected': wake,
+                       'process_command_sequence': session,
+                       'reset_wakeword': lambda: events.append('wake reset'),
+                       'shutdown_audio_stream': lambda _: events.append('wake close')}
+                exec(compile(ast.Module(body=[func], type_ignores=[]), entry, 'exec'), env)
+                env['audio_processing_thread'](stream, stop)
+                self.assertEqual(events, ['wake resume', 'wake detect', 'wake pause', 'prompt',
+                                          ('listen', 4), ('ready', True), ('ready', False),
+                                          ('listen', 10), ('ready', True), ('ready', False),
+                                          ('ready', False), 'wake reset', 'wake resume',
+                                          'wake detect', 'wake close'])
 
     def test_silence_read_failure_is_not_silently_retried(self):
         audio = load_audio()

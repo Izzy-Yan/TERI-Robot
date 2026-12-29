@@ -32,7 +32,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(listen.call_count, 2)
         self.assertEqual(handle.call_args_list[0].args[1], [])
         self.assertEqual(handle.call_args_list[1].args[1], [('What should I name my cat?', 'How about Luna?')])
-        self.assertEqual(listen.call_args.kwargs['timeout'], 4)
+        self.assertEqual([c.kwargs['timeout'] for c in listen.call_args_list], [4, 10])
         self.assertIs(listen.call_args.kwargs['on_listening'], self.listening)
         self.speak.assert_called_once_with('Yes?')
         self.assertEqual(self.listening.call_args, call(False))

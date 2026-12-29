@@ -90,11 +90,13 @@ then returns to wake-word listening. Face enrollment and place naming already
 have their own prompts; the same end phrases cancel those prompts before a name
 is saved.
 
-Each normal listening window waits up to four seconds for speech to begin and
-captures at most ten seconds of speech, after a short microphone calibration.
+The first listening window waits up to four seconds for speech to begin. After
+a follow-up question, the wait is ten seconds from when the microphone has
+opened, calibration has finished, and the listening indicator turns on. Each window
+captures at most ten seconds of speech after speech begins.
 The brighter eyes and listening indicator are active during capture, not
-calibration or cloud transcription. While Groq is responding or face samples are being collected, a subtle upward
-glance, raised brows, and squint indicate thinking; the pose varies between
+calibration or cloud transcription. While Groq is responding or face samples
+are being collected, a subtle upward glance, raised brows, and squint indicate thinking; the pose varies between
 requests. Explicit future gaze targets take precedence over the thinking gaze.
 Built-in commands still run first. The assistant favors concise answers, with
 more detail when a story or longer explanation is requested; the provider's
@@ -114,10 +116,14 @@ phrase. Try “that’s all”, silence, an unrecognized phrase, then a new wake
 Check the thinking and listening indicators, a built-in command, and shutdown
 during a listening window. The capture-start timeout does not bound device or
 cloud-service delays; test the speaker/microphone handoff and timing on the Pi.
+If replies still fail, collect the `Teri.Conversation` and `Teri.Audio` logs
+around a single attempt, including microphone-open, ready, timeout, recognition,
+and error messages. The ready log includes the calibrated energy threshold;
+review logs for private speech or other sensitive information before sharing.
 A question mark in the spoken answer triggers follow-up listening, so rhetorical
-questions can occasionally open a window. Specialized face and place workflows
-use their own existing prompt limits. No live Pi validation is implied by the
-hardware-free tests.
+questions can occasionally open a window. Face-enrollment and place-naming
+prompts in a wake interaction also use the ten-second speech-start wait. No
+live Pi validation is implied by the hardware-free tests.
 
 ### Conversation expressions
 

@@ -225,17 +225,21 @@ def listen_for_turn(timeout=4, on_listening=None):
     recognizer.pause_threshold = 0.8
     try:
         with sr.Microphone() as source:
+            logger.info("Command microphone open; calibrating ambient noise")
             recognizer.adjust_for_ambient_noise(source, duration=0.3)
             try:
                 if on_listening:
                     on_listening(True)
-                logger.info("Ready for speech")
+                logger.info("Ready for speech: start timeout %ss, energy threshold %.1f",
+                            timeout, recognizer.energy_threshold)
                 audio = recognizer.listen(source, timeout=timeout, phrase_time_limit=10)
             finally:
                 if on_listening:
                     on_listening(False)
         try:
-            return ListenResult('ok', recognizer.recognize_google(audio).strip().lower())
+            text = recognizer.recognize_google(audio).strip().lower()
+            logger.info("Speech recognition completed%s", " with text" if text else " without text")
+            return ListenResult('ok', text)
         except sr.UnknownValueError:
             logger.info("Speech was not understood")
             return ListenResult('unknown')
@@ -243,7 +247,7 @@ def listen_for_turn(timeout=4, on_listening=None):
             logger.warning("Speech recognition unavailable: %s", exc)
             return ListenResult('error')
     except sr.WaitTimeoutError:
-        logger.info("Listening window timed out")
+        logger.info("Listening window timed out after %ss waiting for speech", timeout)
         return ListenResult('timeout')
     except Exception as exc:
         logger.error("Command capture failed: %s", exc)

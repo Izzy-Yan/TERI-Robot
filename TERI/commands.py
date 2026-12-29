@@ -6,7 +6,8 @@ from datetime import datetime
 from tts_module import speak
 from conversation_response import ConversationReply, parse_conversation_reply
 from audio_module import recognize_command, listen_for_turn
-from conversation_session import SessionEnded, is_end_phrase, MAX_EXCHANGES, MAX_TURN_CHARS
+from conversation_session import (SessionEnded, is_end_phrase, MAX_EXCHANGES,
+                                  MAX_TURN_CHARS, FOLLOWUP_LISTEN_TIMEOUT)
 from temporal_memory import temporal_memory, EventType, Priority
 from motor_control import move_forward, move_backward, turn_left, turn_right
 from sleep_mode import sleep_mode
@@ -532,7 +533,10 @@ class CommandHandler:
         def nested_listen(timeout=5):
             if stop_event is not None and stop_event.is_set():
                 raise SessionEnded(shutdown=True)
-            result = listen_for_turn(timeout=timeout, on_listening=on_listening)
+            # Face-enrollment and place-naming prompts are follow-ups too.
+            # Keep the argument for legacy callers, but give each prompt the
+            # same full wait after its microphone is ready.
+            result = listen_for_turn(timeout=FOLLOWUP_LISTEN_TIMEOUT, on_listening=on_listening)
             if stop_event is not None and stop_event.is_set():
                 raise SessionEnded(shutdown=True)
             if result.status == "ok" and is_end_phrase(result.text):

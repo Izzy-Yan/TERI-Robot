@@ -218,7 +218,7 @@ class ConversationTests(unittest.TestCase):
         self.commands.listen_for_turn.return_value = types.SimpleNamespace(status='ok', text="that's all")
         with contextlib.redirect_stdout(io.StringIO()):
             self.handler.handle_command('where are we', None, on_listening=ready)
-        self.commands.listen_for_turn.assert_called_once_with(timeout=5, on_listening=ready)
+        self.commands.listen_for_turn.assert_called_once_with(timeout=10, on_listening=ready)
         self.commands.place_recognizer.learn_place.assert_not_called()
         self.commands.speak.assert_any_call('Of course. Just say my name if you need me.', expression='happy')
 
@@ -232,6 +232,7 @@ class ConversationTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.handler.handle_command('recognize face', face, on_listening=Mock())
         self.commands.speak.assert_called_once_with('Of course. Just say my name if you need me.', expression='happy')
+        self.assertEqual(self.commands.listen_for_turn.call_args.kwargs['timeout'], 10)
 
     def test_builtin_question_opens_followup_and_supplies_context_to_groq(self):
         for name in ('handle_face_recognition', 'handle_place_recognition', 'handle_sleep_commands',
