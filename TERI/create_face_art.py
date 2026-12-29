@@ -136,10 +136,10 @@ def brow():
 
 def mouth(expression, opened):
     im=rgba((280,75)); top=[]; bottom=[]
-    tilt=18 if expression=='smirking' else 6
+    tilt=18 if expression=='smirking' else 0 if expression=='happy' else 6
     for x in range(18,263,2):
         t=(x-18)/244
-        y=24+13*math.sin(math.pi*t)-tilt*t
+        y=24+(19 if expression=='happy' else 13)*math.sin(math.pi*t)-tilt*t
         top.append((x,y))
         bottom.append((x,y+(22 if opened else 6)*math.sin(math.pi*t)**0.7))
     glow_line(im,[(x,y+3) for x,y in bottom],(0,145,155,155),4,9)
@@ -156,5 +156,5 @@ def mouth(expression, opened):
 if __name__=='__main__':
     plate();socket();iris();brow()
     for n in range(11): lids(n)
-    for expression in ('neutral','smirking'):
+    for expression in ('neutral','smirking','happy'):
         for opened in (False,True): mouth(expression,opened)

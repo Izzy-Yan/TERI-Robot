@@ -10,6 +10,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "TERI"))
+from conversation_response import ConversationReply, parse_conversation_reply
 
 
 def load_commands():
@@ -56,7 +58,7 @@ class ConversationTests(unittest.TestCase):
         with patch.dict(os.environ, {"GROQ_API_KEY": self.secret}, clear=True), \
                 patch.dict(sys.modules, {"groq": self.sdk}):
             result = self.handler.groq_ai_response("Tell me about the moon")
-        self.assertEqual(result, "Hello, friend!")
+        self.assertEqual(result, ConversationReply("Hello, friend!"))
         self.sdk.Groq.assert_called_once_with(api_key=self.secret, timeout=15.0, max_retries=0)
         client.close.assert_called_once()
         args = client.chat.completions.create.call_args.kwargs
@@ -81,12 +83,12 @@ class ConversationTests(unittest.TestCase):
                 content="<think>private details</think> A friendly answer."))])
         with patch.dict(os.environ, {"GROQ_API_KEY": self.secret}, clear=True), \
                 patch.dict(sys.modules, {"groq": self.sdk}):
-            self.assertEqual(self.handler.groq_ai_response("Hello"), "A friendly answer.")
+            self.assertEqual(self.handler.groq_ai_response("Hello").text, "A friendly answer.")
 
     def test_missing_key_does_not_create_client(self):
         with patch.dict(os.environ, {}, clear=True), patch.dict(sys.modules, {"groq": self.sdk}):
             result = self.handler.groq_ai_response("Hello")
-        self.assertIn("isn't configured", result)
+        self.assertIn("isn't configured", result.text)
         self.sdk.Groq.assert_not_called()
 
     def test_provider_errors_are_safe_and_distinguishable(self):
@@ -100,30 +102,80 @@ class ConversationTests(unittest.TestCase):
                         patch.dict(sys.modules, {"groq": self.sdk}), \
                         contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
                     result = self.handler.groq_ai_response("Hello")
-                self.assertIn(expected, result)
-                self.assertNotIn(self.secret, result + output.getvalue() + errors.getvalue())
+                self.assertIn(expected, result.text)
+                self.assertNotIn(self.secret, result.text + output.getvalue() + errors.getvalue())
 
     def test_empty_response_and_missing_sdk(self):
         self.sdk.Groq.return_value.chat.completions.create.return_value = types.SimpleNamespace(choices=[])
         with patch.dict(os.environ, {"GROQ_API_KEY": self.secret}, clear=True), \
                 patch.dict(sys.modules, {"groq": self.sdk}):
-            self.assertIn("trouble", self.handler.groq_ai_response("Hello"))
+            self.assertIn("trouble", self.handler.groq_ai_response("Hello").text)
         with patch.dict(os.environ, {"GROQ_API_KEY": self.secret}, clear=True), \
                 patch.dict(sys.modules, {"groq": None}):
-            self.assertIn("isn't available", self.handler.groq_ai_response("Hello"))
+            self.assertIn("isn't available", self.handler.groq_ai_response("Hello").text)
+
+    def test_structured_reply_and_invalid_labels(self):
+        self.assertEqual(parse_conversation_reply('{"response":"Hello!","expression":"smirk", "tone":"playful", "gesture":"eye-roll"}', 'Tell me a joke'),
+                         ConversationReply('Hello!', 'smirking', 'eye-roll'))
+        for label in ('"unknown"', 'null', '42', '[]'):
+            response = parse_conversation_reply('{"response":"Hi", "expression":' + label + '}')
+            self.assertEqual(response, ConversationReply('Hi'))
+        self.assertEqual(parse_conversation_reply('{"response":"Hi"}'), ConversationReply('Hi'))
+        self.assertEqual(parse_conversation_reply('```json\n{"response":"Hi", "expression":"happy"}\n```'),
+                         ConversationReply('Hi', 'happy'))
+
+    def test_malformed_output_never_speaks_metadata(self):
+        bad = ('{"response": "Hello", "expression": "happy"',
+               '{"response": 7, "expression":"happy"}',
+               '{"response": "expression: happy"}',
+               'expression: happy\nresponse: Hello',
+               '["Hello", "happy"]', '```json\n{"response":',
+               '{"response":"Hi [happy]", "expression":"happy"}', 'Hi [happy]')
+        for text in bad:
+            with self.subTest(text=text):
+                reply = parse_conversation_reply(text)
+                self.assertEqual(reply.expression, 'neutral')
+                self.assertIsNone(reply.gesture)
+                self.assertNotIn('happy', reply.text)
+                self.assertNotIn('expression', reply.text)
+
+    def test_invalid_expression_cannot_trigger_a_gesture(self):
+        payload = '{"response":"Hello", "expression":"bogus", "tone":"playful", "gesture":"eye-roll"}'
+        self.assertEqual(parse_conversation_reply(payload), ConversationReply('Hello'))
+
+    def test_markdown_is_removed_from_spoken_response(self):
+        self.assertEqual(parse_conversation_reply('{"response":"**Hello** there!", "expression":"happy"}'),
+                         ConversationReply('Hello there!', 'happy'))
+
+    def test_serious_context_suppresses_sassy_gesture_and_expression(self):
+        payload = '{"response":"I am sorry to hear that.","expression":"smirk","tone":"playful","gesture":"eye-roll"}'
+        self.assertEqual(parse_conversation_reply(payload, 'My friend died'),
+                         ConversationReply('I am sorry to hear that.'))
+        payload = '{"response":"That sounds hard.","expression":"happy","tone":"serious","gesture":"eye-roll"}'
+        self.assertEqual(parse_conversation_reply(payload, 'Something happened'),
+                         ConversationReply('That sounds hard.'))
+
+    def test_groq_structured_response_is_parsed(self):
+        self.sdk.Groq.return_value.chat.completions.create.return_value = types.SimpleNamespace(
+            choices=[types.SimpleNamespace(message=types.SimpleNamespace(
+                content='{"response":"What a neat idea!","expression":"curious","tone":"playful","gesture":"none"}'))])
+        with patch.dict(os.environ, {"GROQ_API_KEY": self.secret}, clear=True), \
+                patch.dict(sys.modules, {"groq": self.sdk}):
+            result = self.handler.groq_ai_response('Tell me about the moon')
+        self.assertEqual(result, ConversationReply('What a neat idea!', 'curious'))
 
     def test_built_in_commands_precede_groq_and_fallback_is_spoken(self):
         handlers = ("handle_face_recognition", "handle_place_recognition", "handle_sleep_commands",
                     "handle_temporal_commands", "handle_movement_commands", "handle_volume_control")
         for name in handlers:
             setattr(self.handler, name, Mock(return_value=False))
-        self.handler.groq_ai_response = Mock(return_value="A helpful response.")
+        self.handler.groq_ai_response = Mock(return_value=ConversationReply("A helpful response.", "curious"))
         with contextlib.redirect_stdout(io.StringIO()):
             self.handler.handle_command("hello", None)
             self.handler.groq_ai_response.assert_not_called()
             self.handler.handle_command("explain the moon", None)
         self.handler.groq_ai_response.assert_called_once_with("explain the moon")
-        self.commands.speak.assert_any_call("A helpful response.")
+        self.commands.speak.assert_any_call("A helpful response.", expression="curious", gesture=None)
 
 
 if __name__ == "__main__":

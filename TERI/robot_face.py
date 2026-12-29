@@ -5,13 +5,14 @@ import threading
 import time
 from pathlib import Path
 
-EXPRESSIONS = ("neutral", "curious", "smirking", "eye-roll")
+EXPRESSIONS = ("neutral", "curious", "happy", "smirking", "eye-roll")
+PREVIEW_EXPRESSIONS = ("neutral", "curious", "smirking", "eye-roll")
 EYE_ROLL_SECONDS = 1.8
 
 
 def preview_expression(elapsed, duration=4.0):
     """Choose a looping expression for the standalone preview."""
-    return EXPRESSIONS[int(max(0, elapsed) // duration) % len(EXPRESSIONS)]
+    return PREVIEW_EXPRESSIONS[int(max(0, elapsed) // duration) % len(PREVIEW_EXPRESSIONS)]
 
 
 def clamp_gaze(x, y):
@@ -37,6 +38,8 @@ class FaceAnimator:
         self._override = [None, None]
         self._brow_override = [None, None]
         self._brows = [0.0, 0.0]
+        self._roll_started = None
+        self._previous_expression = "neutral"
         self._expression = "neutral"
         self._expression_started = now if now is not None else time.monotonic()
         self._idle = (0.0, 0.0)
@@ -95,12 +98,32 @@ class FaceAnimator:
             raise ValueError("Unknown expression: " + str(expression))
         with self._lock:
             if expression != self._expression:
+                self._previous_expression = self._expression
                 self._expression = expression
                 self._expression_started = time.monotonic() if now is None else now
+
+    def trigger_eye_roll(self, now=None):
+        """Start one temporary gesture without replacing the speech expression."""
+        with self._lock:
+            self._roll_started = time.monotonic() if now is None else now
+
+    def clear_eye_roll(self):
+        with self._lock:
+            self._roll_started = None
 
     def get_expression(self):
         with self._lock:
             return self._expression
+
+    def get_mouth_fade(self, now=None):
+        """Fade the previous smile toward neutral after speech."""
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            elapsed = max(0.0, now - self._expression_started)
+            if (self._expression == "neutral" and self._previous_expression in ("happy", "smirking")
+                    and elapsed < 0.35):
+                return self._previous_expression, round(255 * (1 - elapsed / 0.35))
+        return None
 
     def update(self, now=None):
         """Return left gaze, right gaze, and eyelid openness (0 to 1)."""
@@ -113,8 +136,10 @@ class FaceAnimator:
         with self._lock:
             targets = [value if value is not None else self._idle for value in self._override]
             expression, started = self._expression, self._expression_started
+            roll_started = self._roll_started
             brow_poses = {"neutral": (0.0, 0.12), "curious": (-0.1, 0.85),
-                          "smirking": (-0.15, 0.5), "eye-roll": (0.25, 0.65)}
+                          "smirking": (-0.15, 0.5), "happy": (0.3, 0.3),
+                          "eye-roll": (0.25, 0.65)}
             brow_targets = [value if value is not None else brow_poses[expression][i]
                             for i, value in enumerate(self._brow_override)]
             brow_blend = 1.0 - math.exp(-5.0 * dt)
@@ -122,8 +147,9 @@ class FaceAnimator:
                            for value, target in zip(self._brows, brow_targets)]
         # A brief, smooth arc takes precedence over gaze during the gesture only;
         # stored independent targets are restored afterwards.
-        phase = (now - started) / EYE_ROLL_SECONDS
-        if expression == "eye-roll" and 0 <= phase < 1:
+        gesture_started = roll_started if roll_started is not None else (started if expression == "eye-roll" else None)
+        phase = (now - gesture_started) / EYE_ROLL_SECONDS if gesture_started is not None else -1
+        if 0 <= phase < 1:
             arc = math.sin(math.pi * phase)
             roll = (-0.55 * math.sin(2 * math.pi * phase) * arc, -0.88 * arc)
             targets = [roll, roll]
@@ -165,7 +191,7 @@ class FaceArtCache:
         art_dir = Path(__file__).with_name("face_art")
         names = ["plate", "socket", "iris", "brow"]
         names += [f"{kind}_{i}" for kind in ("mask", "lid") for i in range(11)]
-        names += [f"mouth_{pose}_{state}" for pose in ("neutral", "smirking")
+        names += [f"mouth_{pose}_{state}" for pose in ("neutral", "smirking", "happy")
                   for state in ("open", "closed")]
         if self.sources is None:
             self.sources = {name: pygame.image.load(str(art_dir / (name + ".png")))
@@ -222,9 +248,18 @@ def draw_face(surface, animator, mouth_open=False, brightness=1.0, now=None):
         surface.blit(work, point(eye_x, 180))
         surface.blit(art[f"lid_{frame}" + suffix], point(eye_x, 180))
         surface.blit(art["brow" + suffix], point(eye_x + 10, 90 - brows[index] * 25))
-    pose = "smirking" if expression == "smirking" else "neutral"
+    pose = expression if expression in ("smirking", "happy") else "neutral"
     speech = "open" if mouth_open else "closed"
     surface.blit(art[f"mouth_{pose}_{speech}"], point(360, 428))
+    fade = animator.get_mouth_fade(now)
+    if fade:
+        old_pose, alpha = fade
+        old_mouth = art[f"mouth_{old_pose}_{speech}"]
+        old_mouth.set_alpha(alpha)
+        try:
+            surface.blit(old_mouth, point(360, 428))
+        finally:
+            old_mouth.set_alpha(255)
 
 
 # Shared by either entry point and any future tracking integration.

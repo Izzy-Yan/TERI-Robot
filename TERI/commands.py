@@ -4,6 +4,7 @@ import time
 import random
 from datetime import datetime
 from tts_module import speak
+from conversation_response import ConversationReply, parse_conversation_reply
 from audio_module import recognize_command
 from temporal_memory import temporal_memory, EventType, Priority
 from motor_control import move_forward, move_backward, turn_left, turn_right
@@ -196,12 +197,12 @@ class CommandHandler:
         """Return a short conversational response without exposing API secrets."""
         api_key = os.environ.get("GROQ_API_KEY", "").strip()
         if not api_key:
-            return "My conversation service isn't configured yet. Please ask my owner to set it up."
+            return ConversationReply("My conversation service isn't configured yet. Please ask my owner to set it up.")
 
         try:
             import groq
         except ImportError:
-            return "My conversation service isn't available right now. Please try again later."
+            return ConversationReply("My conversation service isn't available right now. Please try again later.")
 
         client = None
         try:
@@ -217,7 +218,15 @@ class CommandHandler:
                 messages=[
                     {
                         "role": "system",
-                        "content": "You are TERI, a friendly AI assistant robot. Keep responses concise, helpful, and conversational. Always respond in a warm, friendly tone."
+                        "content": ("You are TERI, a friendly AI assistant robot. Be warm, helpful, "
+                                    "playful when appropriate, and occasionally gently sassy. "
+                                    "For serious, distressing, or upsetting topics be kind and direct; "
+                                    "never use sarcasm, a smirk, or an eye roll. "
+                                    "Reply with one JSON object only: response is 1-2 spoken sentences; "
+                                    "expression is one of neutral, curious, happy, smirk; "
+                                    "tone is playful or serious; gesture is none or eye-roll. "
+                                    "Choose eye-roll rarely, only for lighthearted playful contexts, "
+                                    "never at the user's expense. Do not put labels or formatting in response.")
                     },
                     {
                         "role": "user",
@@ -229,19 +238,14 @@ class CommandHandler:
                 **model_options
             )
             text = response.choices[0].message.content or ""
-            # Some configurable models may include reasoning in their text.
-            text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
-            text = re.sub(r"<think>.*\Z", "", text, flags=re.DOTALL | re.IGNORECASE)
-            return text.strip() if text.strip() else (
-                "I'm having trouble finding an answer right now. Please try again."
-            )
+            return parse_conversation_reply(text, prompt)
         except groq.RateLimitError:
-            return "I've reached my conversation limit for now. Please try again later."
+            return ConversationReply("I've reached my conversation limit for now. Please try again later.")
         except groq.APIConnectionError:
-            return "I can't reach my conversation service right now. Please try again later."
+            return ConversationReply("I can't reach my conversation service right now. Please try again later.")
         except Exception:
             # Provider errors may contain request details. Do not log them or the key.
-            return "I'm having trouble with my conversation service right now. Please try again later."
+            return ConversationReply("I'm having trouble with my conversation service right now. Please try again later.")
         finally:
             if client is not None:
                 try:
@@ -547,7 +551,7 @@ class CommandHandler:
             # 8. AI response as fallback
             ai_response = self.groq_ai_response(command)
             if ai_response:
-                speak(ai_response)
+                speak(ai_response.text, expression=ai_response.expression, gesture=ai_response.gesture)
             else:
                 speak(random.choice(self.didnt_understand_responses))
 

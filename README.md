@@ -79,6 +79,34 @@ Launch `python teri_brain.py` or `./start_teri.sh` from the `TERI` directory in 
 
 To test, say “Hey Teri”, wait for the listening prompt, and ask a question that does not match a built-in command, such as “Explain how the moon formed.” Check for a spoken answer and normal animations. Ask for the time to confirm built-in commands still work. For a missing-key check, temporarily run TERI from a shell with `GROQ_API_KEY` unset and ask a non-built-in question; TERI should say its conversation service needs setup. Missing keys, unavailable services, and rate limits produce spoken fallback messages. Requests use a 15-second SDK timeout and do not automatically retry, but other speech and network calls have their own behavior.
 
+### Conversation expressions
+
+Groq is asked for spoken text and separate expression metadata. Valid expressions
+are neutral, curious, happy, and smirk; malformed or missing metadata falls back
+to neutral, and structured or malformed output is never read aloud as a label.
+During actual playback the chosen expression is shown, while the mouth continues
+to follow speech audio. It returns toward neutral after playback. Built-in
+commands keep their existing priority and use the neutral expression. A rare
+one-shot eye-roll gesture is separate from expressions and has a 60-second
+cooldown. Playback is serialized, so queued utterances cannot reset one
+another’s expressions.
+
+The prompt asks TERI to be warm, playful when appropriate, and kind and direct
+on difficult topics. A conservative local keyword check and a playful-tone
+requirement suppress smirks and eye rolls for recognized sensitive contexts.
+This is not a complete understanding of emotional context, and an AI response
+can still get tone wrong; test it with actual conversations before relying on
+its judgment. Invalid or unknown gesture labels are ignored. The existing gaze
+interface is unchanged; an eye roll temporarily overrides gaze and then returns
+to its stored targets.
+
+On the Pi, start TERI as described above and ask a few non-built-in questions,
+including a lighthearted question and a serious one. Watch the face during the
+answer and afterward, and listen for natural mouth pauses. Confirm no JSON or
+expression names are spoken, then ask for the time to check built-in commands.
+Eye rolls are intentionally infrequent, so they may not appear during a short
+test. Run `python -m unittest discover -s tests` for hardware-free coverage.
+
 ### Shutdown and historical backup
 
 On exit, both active entry points stop accepting wake words and wait for an active voice interaction and the audio worker to finish before closing Pygame. The alternate `main.py` also waits for its asynchronous speech prompts. Microphone capture normally has listening limits, but speech synthesis, recognition, command handling, device reads, and other external calls cannot always be interrupted safely. If one does not return, graceful shutdown can wait indefinitely and logs a waiting message every five seconds; forcibly terminating the process cannot guarantee application-level cleanup. The sleep-mode alarm has its own background thread and is outside the wake-worker shutdown coordination.
@@ -150,7 +178,7 @@ from robot_face import face_animator
 face_animator.set_gaze(0.5, -0.2, eye="both")  # left, right, or both
 face_animator.set_gaze(-0.4, 0.1, eye="left")
 face_animator.clear_gaze()  # resume idle for both eyes
-face_animator.set_expression("curious")  # neutral, curious, smirking, eye-roll
+face_animator.set_expression("curious")  # neutral, curious, happy, smirking, eye-roll
 face_animator.set_expression("smirking")
 face_animator.set_brow(0.7, eye="right")  # -1 lowered to 1 raised
 face_animator.clear_brow(eye="right")      # return to expression pose
@@ -159,8 +187,8 @@ face_animator.clear_brow(eye="right")      # return to expression pose
 Coordinates are normalized, with negative x to the left and negative y up;
 out-of-range vectors are clamped. The calls are thread-safe and gaze eases to
 the target. `clear_gaze(eye="left")` releases just one eye. No camera tracking
-is connected or implemented. Expression selection is also manual: conversations
-do not currently choose expressions. The one-shot `eye-roll` temporarily controls
+is connected or implemented. Groq conversation responses select expressions
+from a validated list; other callers can set them manually. The one-shot `eye-roll` temporarily controls
 both pupils, then returns them to their stored targets; switch to another
 expression and back to replay it. Speech still controls the open mouth in every
 expression, while brows remain expressive. The glow is baked into the artwork,

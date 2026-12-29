@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import struct
+import threading
 import sys
 import types
 import unittest
@@ -52,6 +53,7 @@ class PlaybackTests(unittest.TestCase):
         self.tts = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, {'pygame': self.pygame, 'gtts': self.gtts}):
             spec.loader.exec_module(self.tts)
+        self.tts.face_animator = Mock()
 
     def test_playback_drives_pose_and_cleans_up(self):
         observed = []
@@ -61,6 +63,78 @@ class PlaybackTests(unittest.TestCase):
             self.tts.speak('hello')
         self.assertEqual(observed, [True, False])
         self.assertFalse(self.tts.is_mouth_open())
+
+    def test_synthesis_does_not_start_expression_and_playback_error_resets_it(self):
+        synthesis_started = threading.Event()
+        allow_play = threading.Event()
+        def save(_):
+            synthesis_started.set()
+            allow_play.wait(2)
+        self.gtts.gTTS.return_value.save.side_effect = save
+        self.channel.get_busy.side_effect = RuntimeError('device failure')
+        thread = threading.Thread(target=self.tts.speak, args=('hello',), kwargs={'expression': 'happy'})
+        with self.assertLogs('Teri.TTS', level='ERROR'):
+            thread.start()
+            try:
+                self.assertTrue(synthesis_started.wait(2))
+                self.tts.face_animator.set_expression.assert_not_called()
+            finally:
+                allow_play.set()
+                thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.tts.face_animator.set_expression.call_args_list,
+                         [unittest.mock.call('happy'), unittest.mock.call('neutral')])
+
+    def test_overlapping_speech_keeps_expression_until_its_own_playback_ends(self):
+        first_playing = threading.Event()
+        release_first = threading.Event()
+        second_entered = threading.Event()
+        first_channel, second_channel = Mock(), Mock()
+        def first_busy():
+            first_playing.set()
+            return not release_first.is_set()
+        first_channel.get_busy.side_effect = first_busy
+        second_channel.get_busy.return_value = False
+        first_sound, second_sound = Mock(), Mock()
+        for sound in (first_sound, second_sound):
+            sound.get_length.return_value = 0.04
+            sound.get_raw.return_value = struct.pack('<40h', *([10000] * 40))
+        first_sound.play.return_value = first_channel
+        second_sound.play.return_value = second_channel
+        self.pygame.mixer.Sound.side_effect = [first_sound, second_sound]
+        first = threading.Thread(target=self.tts.speak, args=('first',), kwargs={'expression': 'curious'})
+        def second_speech():
+            second_entered.set()
+            self.tts.speak('second', expression='happy')
+        second = threading.Thread(target=second_speech)
+        first.start()
+        try:
+            self.assertTrue(first_playing.wait(2))
+            second.start()
+            self.assertTrue(second_entered.wait(2))
+            self.tts.face_animator.set_expression.assert_called_once_with('curious')
+            second_sound.play.assert_not_called()
+        finally:
+            release_first.set()
+            first.join(2)
+            if second.ident is not None:
+                second.join(2)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(self.tts.face_animator.set_expression.call_args_list,
+                         [unittest.mock.call('curious'), unittest.mock.call('neutral'),
+                          unittest.mock.call('happy'), unittest.mock.call('neutral')])
+
+    def test_eye_roll_is_temporary_and_rate_limited(self):
+        self.channel.get_busy.side_effect = None
+        self.channel.get_busy.return_value = False
+        self.tts.speak('one', expression='smirking', gesture='eye-roll')
+        self.tts.speak('two', expression='happy', gesture='eye-roll')
+        self.tts.face_animator.trigger_eye_roll.assert_called_once()
+        self.assertEqual(self.tts.face_animator.clear_eye_roll.call_count, 2)
+        self.assertEqual(self.tts.face_animator.set_expression.call_args_list,
+                         [unittest.mock.call('smirking'), unittest.mock.call('neutral'),
+                          unittest.mock.call('happy'), unittest.mock.call('neutral')])
 
     def test_analysis_failure_still_plays_and_closes(self):
         self.pygame.mixer.Sound.return_value.get_raw.side_effect = RuntimeError('decode')
@@ -78,6 +152,7 @@ class PlaybackTests(unittest.TestCase):
         with self.assertLogs('Teri.TTS', level='ERROR'):
             self.tts.speak('hello')
         self.assertEqual(end.call_count, 2)
+        self.tts.face_animator.set_expression.assert_not_called()
         self.assertFalse(self.tts.is_mouth_open())
 
 

@@ -65,6 +65,7 @@ def main():
         def update(self, now): return ((0, 0), (0, 0), 1)
         def get_expression(self): return 'smirking'
         def get_brows(self): return (0, 0.48)
+        def get_mouth_fade(self, now): return None
 
     output = Surface(Image.new('RGBA', (1000, 600)))
     draw_face(output, Still())

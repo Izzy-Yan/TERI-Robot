@@ -7,6 +7,7 @@ from gtts import gTTS
 import pygame
 
 from speech_animation import mouth_open, mouth_timeline
+from robot_face import face_animator
 
 logger = logging.getLogger('Teri.TTS')
 pygame.mixer.init()
@@ -17,6 +18,8 @@ speech_callbacks = {'on_start': None, 'on_end': None}
 _speech_lock = threading.Lock()
 _animation_lock = threading.Lock()
 _animation = None
+_last_eye_roll = None
+EYE_ROLL_COOLDOWN = 60.0
 
 
 def set_speech_callbacks(on_start=None, on_end=None):
@@ -37,10 +40,12 @@ def is_mouth_open():
         return channel.get_busy() and mouth_open(timeline, time.monotonic() - started)
 
 
-def speak(text):
-    """Generate and play speech, with animation based on its decoded samples."""
-    global speaking_channel, _animation
+def speak(text, expression="neutral", gesture=None):
+    """Play one serialized utterance with its own validated face expression."""
+    global speaking_channel, _animation, _last_eye_roll
+    expression = expression if expression in ("neutral", "curious", "happy", "smirking") else "neutral"
     with _speech_lock:
+        animation_started = False
         try:
             temp_mp3 = "/tmp/tts.mp3"
             gTTS(text=text, lang='en', slow=False).save(temp_mp3)
@@ -60,6 +65,17 @@ def speak(text):
                 return
             with _animation_lock:
                 _animation = (speaking_channel, started, timeline)
+            # The lock owns both speech and expression through cleanup, so a
+            # queued utterance cannot reset the current utterance's face.
+            try:
+                face_animator.set_expression(expression)
+                animation_started = True
+                if (gesture == "eye-roll" and
+                        (_last_eye_roll is None or started - _last_eye_roll >= EYE_ROLL_COOLDOWN)):
+                    face_animator.trigger_eye_roll()
+                    _last_eye_roll = started
+            except Exception:
+                logger.exception("Could not set speech expression")
             if speech_callbacks['on_start']:
                 try:
                     speech_callbacks['on_start'](duration)
@@ -73,6 +89,12 @@ def speak(text):
             with _animation_lock:
                 _animation = None
             speaking_channel = None
+            if animation_started:
+                try:
+                    face_animator.clear_eye_roll()
+                    face_animator.set_expression("neutral")
+                except Exception:
+                    logger.exception("Could not reset speech expression")
             if speech_callbacks['on_end']:
                 try:
                     speech_callbacks['on_end']()

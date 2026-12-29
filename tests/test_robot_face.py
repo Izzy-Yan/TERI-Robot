@@ -82,6 +82,29 @@ class FaceTests(unittest.TestCase):
         face.set_expression('curious', now=3)
         self.assertEqual(face.get_expression(), 'curious')
 
+    def test_mouth_fades_to_neutral_and_new_expression_cancels_fade(self):
+        face = FaceAnimator(now=0)
+        face.set_expression('happy', now=1)
+        face.set_expression('neutral', now=2)
+        self.assertEqual(face.get_mouth_fade(2), ('happy', 255))
+        self.assertTrue(0 < face.get_mouth_fade(2.2)[1] < 255)
+        self.assertIsNone(face.get_mouth_fade(2.4))
+        face.set_expression('smirking', now=2.2)
+        self.assertIsNone(face.get_mouth_fade(2.2))
+
+    def test_gesture_is_one_shot_and_preserves_expression_and_gaze(self):
+        face = FaceAnimator(rng=random.Random(2), now=0)
+        face.set_expression('happy', now=0)
+        face.set_gaze(1, 0, 'right')
+        face.trigger_eye_roll(now=1)
+        _, right, _ = face.update(1.5)
+        self.assertLess(right[1], 0)
+        self.assertEqual(face.get_expression(), 'happy')
+        face.clear_eye_roll()
+        _, right2, _ = face.update(1.7)
+        self.assertGreater(right2[0], right[0])
+        self.assertEqual(face.get_expression(), 'happy')
+
     def test_eye_roll_moves_across_both_sides(self):
         # Reset smoothing for each sample to inspect the intended path.
         samples = []
@@ -112,6 +135,7 @@ class FaceTests(unittest.TestCase):
         animator = Mock()
         animator.update.return_value = ((-1, 0), (1, 0), 0.2)
         animator.get_expression.return_value = 'smirking'
+        animator.get_mouth_fade.return_value = None
         animator.get_brows.return_value = (0, 0.5)
         pygame = types.SimpleNamespace(BLEND_RGBA_MULT=1)
         with patch.dict(sys.modules, {'pygame': pygame}), patch.object(robot_face, '_face_art_cache', cache):
@@ -168,6 +192,7 @@ class FaceTests(unittest.TestCase):
         surface = pygame.Surface((1000, 600))
         animator = Mock()
         animator.get_expression.return_value = 'smirking'
+        animator.get_mouth_fade.return_value = None
         animator.get_brows.return_value = (0, 0.5)
         animator.update.return_value = ((1, 0), (-1, 0), 1)
         draw_face(surface, animator, mouth_open=False)
