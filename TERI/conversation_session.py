@@ -14,8 +14,9 @@ END_PHRASES = re.compile(r"^(?:that(?:'?s| is) all|that(?:'?s| is) it|that will 
 
 class SessionEnded(Exception):
     """A nested command's listening window was cancelled or shut down."""
-    def __init__(self, shutdown=False):
+    def __init__(self, shutdown=False, silent=False):
         self.shutdown = shutdown
+        self.silent = silent
 
 
 def is_end_phrase(text):
@@ -43,11 +44,14 @@ def run_session(listen, handle, speak, set_listening, set_thinking, stop_event):
                 return
             timeout = INITIAL_LISTEN_TIMEOUT if turn == 0 else FOLLOWUP_LISTEN_TIMEOUT
             logger.info("Starting %s listening window", "initial" if turn == 0 else "follow-up")
-            result = listen(timeout=timeout, on_listening=set_listening)
+            result = listen(timeout=timeout, on_listening=set_listening, retry_unknown=(turn > 0))
             if stop_event.is_set():
                 return
-            if result.status == 'unknown':
-                speak("Sorry, I didn't catch that.", expression='curious')
+            if result.status in ('timeout', 'unknown'):
+                logger.info("%s listening ended without understood speech: %s",
+                            "Initial" if turn == 0 else "Follow-up", result.status)
+                if turn == 0:
+                    speak("Sorry, I didn't catch that.", expression='curious')
                 return
             if result.status == 'error':
                 speak("I'm having trouble listening right now. Please try again.")

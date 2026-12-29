@@ -213,44 +213,92 @@ class ListenResult(NamedTuple):
     text: str = None
 
 
-def listen_for_turn(timeout=4, on_listening=None):
-    """Capture one bounded phrase; signal only the actual microphone wait.
+def listen_for_turn(timeout=4, on_listening=None, retry_unknown=False):
+    """Capture a phrase with a monotonic deadline starting after readiness.
 
-    The wake stream must already be paused. Recognition runs after the mic is
-    closed, so the listening indicator cannot be mistaken for readiness then.
+    Follow-ups may retry false triggers without resetting that deadline. The
+    microphone is closed and the indicator off during cloud transcription.
     """
     recognizer = sr.Recognizer()
     recognizer.energy_threshold = 300
     recognizer.dynamic_energy_threshold = True
     recognizer.pause_threshold = 0.8
+    ready_at = deadline = None
+    calibrated = False
     try:
-        with sr.Microphone() as source:
-            logger.info("Command microphone open; calibrating ambient noise")
-            recognizer.adjust_for_ambient_noise(source, duration=0.3)
-            try:
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                logger.info("Follow-up deadline reached after %.2fs", time.monotonic() - ready_at)
+                return ListenResult('timeout')
+            with sr.Microphone() as source:
+                logger.info("Command microphone opened (retry=%s)", calibrated)
+                if not calibrated:
+                    calibration_started = time.monotonic()
+                    recognizer.adjust_for_ambient_noise(source, duration=0.3)
+                    calibrated = True
+                    logger.info("Calibration finished in %.2fs; energy threshold %.1f",
+                                time.monotonic() - calibration_started, recognizer.energy_threshold)
                 if on_listening:
                     on_listening(True)
-                logger.info("Ready for speech: start timeout %ss, energy threshold %.1f",
-                            timeout, recognizer.energy_threshold)
-                audio = recognizer.listen(source, timeout=timeout, phrase_time_limit=10)
-            finally:
-                if on_listening:
-                    on_listening(False)
-        try:
-            text = recognizer.recognize_google(audio).strip().lower()
-            logger.info("Speech recognition completed%s", " with text" if text else " without text")
-            return ListenResult('ok', text)
-        except sr.UnknownValueError:
-            logger.info("Speech was not understood")
-            return ListenResult('unknown')
-        except sr.RequestError as exc:
-            logger.warning("Speech recognition unavailable: %s", exc)
-            return ListenResult('error')
-    except sr.WaitTimeoutError:
-        logger.info("Listening window timed out after %ss waiting for speech", timeout)
-        return ListenResult('timeout')
+                try:
+                    first_attempt = deadline is None
+                    if first_attempt:
+                        ready_at = time.monotonic()
+                        deadline = ready_at + timeout
+                    while True:
+                        remaining = timeout if first_attempt else deadline - time.monotonic()
+                        first_attempt = False
+                        if remaining <= 0:
+                            logger.info("Speech-start deadline reached after %.2fs", time.monotonic() - ready_at)
+                            return ListenResult('timeout')
+                        capture_started = time.monotonic()
+                        logger.info("Ready for speech: elapsed %.2fs, start timeout %.2fs, phrase limit 10s",
+                                    capture_started - ready_at, remaining)
+                        try:
+                            audio = recognizer.listen(source, timeout=remaining, phrase_time_limit=10)
+                            logger.info("Capture finished after %.2fs (%.2fs since readiness)",
+                                        time.monotonic() - capture_started, time.monotonic() - ready_at)
+                            break
+                        except sr.WaitTimeoutError:
+                            remaining = deadline - time.monotonic()
+                            logger.info("SpeechRecognition timed out after %.2fs; %.2fs remain",
+                                        time.monotonic() - capture_started, max(0.0, remaining))
+                            if not retry_unknown or remaining <= 0:
+                                return ListenResult('timeout')
+                            # A device may return buffers faster than real time;
+                            # don't let an early library timeout shorten the window.
+                            time.sleep(min(0.05, remaining))
+                finally:
+                    if on_listening:
+                        on_listening(False)
+            recognition_started = time.monotonic()
+            if getattr(audio, 'frame_data', None) == b'':
+                logger.info("Capture was empty; skipping transcription")
+                text = ''
+            else:
+                try:
+                    text = recognizer.recognize_google(audio).strip().lower()
+                except sr.UnknownValueError:
+                    text = ''
+                except sr.RequestError as exc:
+                    logger.warning("Speech recognition request failed (%s) after %.2fs",
+                                   type(exc).__name__, time.monotonic() - recognition_started)
+                    return ListenResult('error')
+            logger.info("Speech recognition %s after %.2fs (%.2fs since readiness)",
+                        "returned text" if text else "did not understand audio",
+                        time.monotonic() - recognition_started, time.monotonic() - ready_at)
+            if text:
+                return ListenResult('ok', text)
+            if not retry_unknown:
+                return ListenResult('unknown')
+            # Reopen the microphone only after recognition; retain both the
+            # original deadline and the calibrated dynamic energy threshold.
+            remaining = deadline - time.monotonic()
+            logger.info("Retrying unrecognized follow-up audio within the original deadline")
+            if remaining > 0:
+                time.sleep(min(0.05, remaining))
     except Exception as exc:
-        logger.error("Command capture failed: %s", exc)
+        logger.error("Command capture failed (%s)", type(exc).__name__)
         return ListenResult('error')
 
 

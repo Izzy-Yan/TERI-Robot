@@ -84,16 +84,21 @@ To test, say “Hey Teri”, wait for the listening prompt, and ask a question t
 After the wake phrase TERI says “Yes?” and listens once. If her spoken answer
 contains a question, she opens another listening window without requiring the
 wake phrase, for up to three follow-ups. Say “that’s all”, “nothing else”,
-“no thanks”, or “goodbye” in a listening window to finish. A silent timeout
-returns to wake-word listening; unclear speech gets a brief clarification and
-then returns to wake-word listening. Face enrollment and place naming already
-have their own prompts; the same end phrases cancel those prompts before a name
-is saved.
+“no thanks”, or “goodbye” in a listening window to finish. An initial command
+that times out or is not understood gets a brief apology. A follow-up with no
+understood reply returns quietly to wake-word listening. Face enrollment and
+place naming already have their own prompts; the same end phrases cancel those
+prompts before a name is saved.
 
 The first listening window waits up to four seconds for speech to begin. After
 a follow-up question, the wait is ten seconds from when the microphone has
-opened, calibration has finished, and the listening indicator turns on. Each window
-captures at most ten seconds of speech after speech begins.
+opened, calibration has finished, and the listening indicator turns on. One
+monotonic deadline covers the full follow-up: an unrecognized noise trigger or
+an early SpeechRecognition timeout is retried within the remaining time rather
+than restarting it. Each capture lasts at most ten seconds after speech begins.
+During transcription the microphone is closed and the indicator goes off; a
+retry reopens it without repeating calibration. Transcription time counts
+against the original follow-up deadline and can itself block beyond it.
 The brighter eyes and listening indicator are active during capture, not
 calibration or cloud transcription. While Groq is responding or face samples
 are being collected, a subtle upward glance, raised brows, and squint indicate thinking; the pose varies between
@@ -113,13 +118,26 @@ the audio and text. No interruption while TERI speaks is supported.
 On the Pi, try asking a non-built-in question that encourages TERI to ask you a
 question, wait for the bright listening eyes, and answer without saying the wake
 phrase. Try “that’s all”, silence, an unrecognized phrase, then a new wake word.
+From the repository root, run the following on the Pi to exercise its installed
+SpeechRecognition library with synthetic input as well as the other handoff
+checks; this is not a live microphone test. The listening-loop tests were also
+run with SpeechRecognition 3.14.2 using synthetic buffers:
+
+```bash
+python -m unittest discover -s tests -p test_wakeword.py
+```
+
 Check the thinking and listening indicators, a built-in command, and shutdown
 during a listening window. The capture-start timeout does not bound device or
 cloud-service delays; test the speaker/microphone handoff and timing on the Pi.
 If replies still fail, collect the `Teri.Conversation` and `Teri.Audio` logs
-around a single attempt, including microphone-open, ready, timeout, recognition,
-and error messages. The ready log includes the calibrated energy threshold;
-review logs for private speech or other sensitive information before sharing.
+around a single attempt, including microphone-open, calibration, ready, capture,
+recognition, retry, and timeout messages, plus the checkout revision and
+installed SpeechRecognition version. These timing logs omit recognized text and
+request error details, but other TERI logs may contain private speech; review
+all logs for sensitive information before sharing. A very short capture followed
+by an unrecognized result can indicate noise or speaker playback triggering VAD,
+but it does not establish the cause without Pi logs.
 A question mark in the spoken answer triggers follow-up listening, so rhetorical
 questions can occasionally open a window. Face-enrollment and place-naming
 prompts in a wake interaction also use the ten-second speech-start wait. No

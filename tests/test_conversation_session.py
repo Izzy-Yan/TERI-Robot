@@ -33,6 +33,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(handle.call_args_list[0].args[1], [])
         self.assertEqual(handle.call_args_list[1].args[1], [('What should I name my cat?', 'How about Luna?')])
         self.assertEqual([c.kwargs['timeout'] for c in listen.call_args_list], [4, 10])
+        self.assertEqual([c.kwargs['retry_unknown'] for c in listen.call_args_list], [False, True])
         self.assertIs(listen.call_args.kwargs['on_listening'], self.listening)
         self.speak.assert_called_once_with('Yes?')
         self.assertEqual(self.listening.call_args, call(False))
@@ -49,6 +50,18 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(self.speak.call_args_list,
                                  [call('Yes?')] + ([call("I'm having trouble listening right now. Please try again.")]
                                                   if status == 'error' else []))
+
+    def test_initial_silence_apologizes_but_followup_silence_is_quiet(self):
+        for status in ('timeout', 'unknown'):
+            with self.subTest(status=status):
+                self.speak.reset_mock()
+                self.run_session(Mock(return_value=result(status)), Mock())
+                self.speak.assert_has_calls([call('Yes?'),
+                                            call("Sorry, I didn't catch that.", expression='curious')])
+                self.speak.reset_mock()
+                self.run_session(Mock(side_effect=[result('ok', 'hello'), result(status)]),
+                                 Mock(return_value='What next?'))
+                self.speak.assert_called_once_with('Yes?')
 
     def test_not_understood_gets_a_curious_response_and_exits(self):
         handle = Mock()

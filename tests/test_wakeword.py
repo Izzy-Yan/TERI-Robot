@@ -207,7 +207,8 @@ class WakeWordTests(unittest.TestCase):
             return 'What do you think?' if len(histories) == 1 else 'Thanks for answering.'
         def listening(active):
             events.append(('ready' if active else 'not_ready', clock[0]))
-        run_session(audio.listen_for_turn, handle, Mock(), listening, Mock(), threading.Event())
+        with patch.object(audio.time, 'monotonic', side_effect=lambda: clock[0]):
+            run_session(audio.listen_for_turn, handle, Mock(), listening, Mock(), threading.Event())
         self.assertEqual(waits, [(4, 10), (10, 10)])
         self.assertEqual(histories[1], ('my answer', [('hello', 'What do you think?')]))
         self.assertEqual([name for name, _ in events],
@@ -242,12 +243,268 @@ class WakeWordTests(unittest.TestCase):
         audio.sr.Microphone = Microphone
         handle = Mock(return_value='Would you like more?')
         def ready(active): events.append(('ready' if active else 'not_ready', clock[0]))
-        run_session(audio.listen_for_turn, handle, Mock(), ready, Mock(), threading.Event())
+        with patch.object(audio.time, 'monotonic', side_effect=lambda: clock[0]):
+            run_session(audio.listen_for_turn, handle, Mock(), ready, Mock(), threading.Event())
         self.assertEqual(handle.call_count, 1)
         second_ready = [time for event, time in events if event == 'ready'][1]
         second_not_ready = [time for event, time in events if event == 'not_ready'][1]
         self.assertAlmostEqual(second_not_ready - second_ready, 10.0)
         self.assertEqual(events[-1][0], 'not_ready')
+
+    def test_unrecognized_early_audio_retries_with_remaining_time_and_no_recalibration(self):
+        audio = load_audio()
+        for name in ('WaitTimeoutError', 'UnknownValueError', 'RequestError'):
+            setattr(audio.sr, name, type(name, (Exception,), {}))
+        clock = [0.0]
+        events = []
+        recognizer = Mock()
+        def calibrate(source, duration):
+            events.append('calibrate')
+            clock[0] += duration
+        recognizer.adjust_for_ambient_noise.side_effect = calibrate
+        timeouts = []
+        def capture(source, timeout, phrase_time_limit):
+            timeouts.append(timeout)
+            clock[0] += 0.8 if len(timeouts) == 1 else 6.0
+            return b'noise' if len(timeouts) == 1 else b'reply'
+        recognizer.listen.side_effect = capture
+        def transcribe(data):
+            clock[0] += 0.2
+            if data == b'noise':
+                raise audio.sr.UnknownValueError()
+            return 'A real answer'
+        recognizer.recognize_google.side_effect = transcribe
+        class Microphone:
+            def __enter__(self):
+                events.append('open')
+                return object()
+            def __exit__(self, *args): events.append('close')
+        audio.sr.Recognizer = Mock(return_value=recognizer)
+        audio.sr.Microphone = Microphone
+        with patch.object(audio.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(audio.time, 'sleep', side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            result = audio.listen_for_turn(timeout=10, retry_unknown=True,
+                                           on_listening=lambda active: events.append(active))
+        self.assertEqual(result, audio.ListenResult('ok', 'a real answer'))
+        self.assertEqual(len(timeouts), 2)
+        self.assertAlmostEqual(timeouts[0], 10.0)
+        self.assertAlmostEqual(timeouts[1], 8.95)
+        self.assertEqual(events, ['open', 'calibrate', True, False, 'close',
+                                  'open', True, False, 'close'])
+        recognizer.adjust_for_ambient_noise.assert_called_once()
+
+    def test_false_trigger_then_followup_reply_reaches_handler_with_history(self):
+        audio = load_audio()
+        for name in ('WaitTimeoutError', 'UnknownValueError', 'RequestError'):
+            setattr(audio.sr, name, type(name, (Exception,), {}))
+        clock = [0.0]
+        captures = iter(((0.2, b'first'), (1.0, b'noise'), (5.0, b'answer')))
+        class Microphone:
+            def __enter__(self): return object()
+            def __exit__(self, *args): pass
+        class Recognizer:
+            def adjust_for_ambient_noise(self, source, duration): clock[0] += duration
+            def listen(self, source, timeout, phrase_time_limit):
+                delay, recording = next(captures)
+                if delay > timeout:
+                    raise audio.sr.WaitTimeoutError()
+                clock[0] += delay
+                return recording
+            def recognize_google(self, recording):
+                if recording == b'noise':
+                    raise audio.sr.UnknownValueError()
+                return {b'first': 'hello', b'answer': 'my follow up'}[recording]
+        audio.sr.Recognizer = Recognizer
+        audio.sr.Microphone = Microphone
+        handle = Mock(side_effect=['What next?', 'Got it.'])
+        speaking = Mock()
+        with patch.object(audio.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(audio.time, 'sleep', side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            run_session(audio.listen_for_turn, handle, speaking, Mock(), Mock(), threading.Event())
+        self.assertEqual(handle.call_count, 2)
+        self.assertEqual(handle.call_args_list[1].args[:2], ('my follow up', [('hello', 'What next?')]))
+        speaking.assert_called_once_with('Yes?')
+
+    def test_empty_capture_retries_without_requesting_transcription(self):
+        audio = load_audio()
+        for name in ('WaitTimeoutError', 'UnknownValueError', 'RequestError'):
+            setattr(audio.sr, name, type(name, (Exception,), {}))
+        clock = [0.0]
+        recognizer = Mock()
+        recognizer.adjust_for_ambient_noise.side_effect = lambda source, duration: None
+        captures = [types.SimpleNamespace(frame_data=b''), types.SimpleNamespace(frame_data=b'voice')]
+        def capture(source, timeout, phrase_time_limit):
+            clock[0] += 1
+            return captures.pop(0)
+        recognizer.listen.side_effect = capture
+        recognizer.recognize_google.return_value = 'hello'
+        class Microphone:
+            def __enter__(self): return object()
+            def __exit__(self, *args): pass
+        audio.sr.Recognizer = Mock(return_value=recognizer)
+        audio.sr.Microphone = Microphone
+        with patch.object(audio.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(audio.time, 'sleep', side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            reply = audio.listen_for_turn(timeout=10, retry_unknown=True)
+        self.assertEqual(reply, audio.ListenResult('ok', 'hello'))
+        recognizer.recognize_google.assert_called_once()
+        self.assertEqual(recognizer.recognize_google.call_args.args[0].frame_data, b'voice')
+
+    def test_timing_logs_exclude_transcript_and_request_error_details(self):
+        audio = load_audio()
+        for name in ('WaitTimeoutError', 'UnknownValueError', 'RequestError'):
+            setattr(audio.sr, name, type(name, (Exception,), {}))
+        recognizer = Mock()
+        recognizer.listen.return_value = b'audio'
+        audio.sr.Recognizer = Mock(return_value=recognizer)
+        mic = Mock()
+        mic.__enter__ = Mock(return_value=object())
+        mic.__exit__ = Mock(return_value=False)
+        audio.sr.Microphone = Mock(return_value=mic)
+        sensitive = 'synthetic-private-value'
+        recognizer.recognize_google.return_value = sensitive
+        with self.assertLogs('Teri.Audio', level='INFO') as logs:
+            result = audio.listen_for_turn(timeout=10, retry_unknown=True)
+        self.assertEqual(result.text, sensitive)
+        self.assertNotIn(sensitive, '\n'.join(logs.output))
+        self.assertIn('start timeout', '\n'.join(logs.output))
+        recognizer.recognize_google.side_effect = audio.sr.RequestError(sensitive)
+        with self.assertLogs('Teri.Audio', level='INFO') as logs:
+            result = audio.listen_for_turn(timeout=10, retry_unknown=True)
+        self.assertEqual(result.status, 'error')
+        self.assertNotIn(sensitive, '\n'.join(logs.output))
+
+    def test_early_library_timeout_does_not_end_followup_before_wall_deadline(self):
+        audio = load_audio()
+        for name in ('WaitTimeoutError', 'UnknownValueError', 'RequestError'):
+            setattr(audio.sr, name, type(name, (Exception,), {}))
+        clock = [0.0]
+        recognizer = Mock()
+        recognizer.adjust_for_ambient_noise.side_effect = lambda source, duration: None
+        timeouts = []
+        def capture(source, timeout, phrase_time_limit):
+            timeouts.append(timeout)
+            clock[0] += 1 if len(timeouts) == 1 else timeout
+            raise audio.sr.WaitTimeoutError()
+        recognizer.listen.side_effect = capture
+        class Microphone:
+            def __enter__(self): return object()
+            def __exit__(self, *args): pass
+        audio.sr.Recognizer = Mock(return_value=recognizer)
+        audio.sr.Microphone = Microphone
+        ready = Mock()
+        def pause(seconds): clock[0] += seconds
+        with patch.object(audio.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(audio.time, 'sleep', side_effect=pause):
+            result = audio.listen_for_turn(timeout=10, retry_unknown=True, on_listening=ready)
+        self.assertEqual(result.status, 'timeout')
+        self.assertEqual(len(timeouts), 2)
+        self.assertAlmostEqual(timeouts[0], 10)
+        self.assertAlmostEqual(timeouts[1], 8.95)
+        self.assertGreaterEqual(clock[0], 10)
+        self.assertEqual(ready.call_args_list, [unittest.mock.call(True), unittest.mock.call(False)])
+
+    @unittest.skipUnless(importlib.util.find_spec('speech_recognition'),
+                         'SpeechRecognition is not installed')
+    def test_installed_speechrecognition_listen_receives_real_ten_second_timeout(self):
+        # Exercise the installed library's real listen/VAD loop using synthetic
+        # microphone buffers; no real microphone or online service is needed.
+        import speech_recognition as sr
+        for speech in (True, False):
+            with self.subTest(speech=speech):
+                audio = load_audio()
+                audio.sr = sr
+                clock = [0.0]
+                called = []
+                class Source(sr.AudioSource):
+                    SAMPLE_RATE = 16000
+                    SAMPLE_WIDTH = 2
+                    CHUNK = 1600
+                    def __init__(self): self.read_count = 0
+                    def __enter__(self):
+                        self.stream = self
+                        return self
+                    def __exit__(self, *args): self.stream = None
+                    def read(self, size):
+                        self.read_count += 1
+                        clock[0] += 0.1
+                        amplitude = 4000 if speech and 75 <= self.read_count < 85 else 0
+                        return struct.pack('<1600h', *([amplitude] * 1600))
+                source = Source()
+                original_listen = sr.Recognizer.listen
+                def listen_spy(recognizer, source, timeout=None, phrase_time_limit=None, **kwargs):
+                    called.append((timeout, phrase_time_limit))
+                    return original_listen(recognizer, source, timeout=timeout,
+                                           phrase_time_limit=phrase_time_limit, **kwargs)
+                ready = []
+                with patch.object(sr, 'Microphone', return_value=source), \
+                        patch.object(sr.Recognizer, 'listen', new=listen_spy), \
+                        patch.object(sr.Recognizer, 'recognize_google', return_value='late reply'), \
+                        patch.object(audio.time, 'monotonic', side_effect=lambda: clock[0]), \
+                        patch.object(audio.time, 'sleep', side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+                    result = audio.listen_for_turn(timeout=10, retry_unknown=True,
+                                                   on_listening=lambda active: ready.append((active, clock[0])))
+                self.assertEqual(called[0], (10, 10))
+                self.assertEqual(result.status, 'ok' if speech else 'timeout')
+                self.assertTrue(ready[0][0])
+                self.assertFalse(ready[-1][0])
+                if speech:
+                    self.assertEqual(result.text, 'late reply')
+                    self.assertGreater(ready[-1][1] - ready[0][1], 7)
+                else:
+                    self.assertGreaterEqual(ready[-1][1] - ready[0][1], 10)
+
+    @unittest.skipUnless(importlib.util.find_spec('speech_recognition'),
+                         'SpeechRecognition is not installed')
+    def test_installed_speechrecognition_retries_noise_then_hears_reply(self):
+        import speech_recognition as sr
+        audio = load_audio()
+        audio.sr = sr
+        clock = [0.0]
+        sources = []
+        class Source(sr.AudioSource):
+            SAMPLE_RATE = 16000
+            SAMPLE_WIDTH = 2
+            CHUNK = 1600
+            def __init__(self, index):
+                self.index, self.read_count = index, 0
+            def __enter__(self):
+                self.stream = self
+                return self
+            def __exit__(self, *args): self.stream = None
+            def read(self, size):
+                self.read_count += 1
+                clock[0] += 0.1
+                first_voice = 13 <= self.read_count < 23
+                second_voice = 25 <= self.read_count < 35
+                amplitude = 5000 if (first_voice if self.index == 0 else second_voice) else 0
+                return struct.pack('<1600h', *([amplitude] * 1600))
+        def microphone():
+            source = Source(len(sources))
+            sources.append(source)
+            return source
+        calls = []
+        original_listen = sr.Recognizer.listen
+        def listen_spy(recognizer, source, timeout=None, phrase_time_limit=None, **kwargs):
+            calls.append((timeout, phrase_time_limit))
+            return original_listen(recognizer, source, timeout=timeout,
+                                   phrase_time_limit=phrase_time_limit, **kwargs)
+        ready = []
+        with patch.object(sr, 'Microphone', side_effect=microphone), \
+                patch.object(sr.Recognizer, 'listen', new=listen_spy), \
+                patch.object(sr.Recognizer, 'recognize_google', side_effect=[sr.UnknownValueError(), 'heard you']), \
+                patch.object(audio.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(audio.time, 'sleep', side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            result = audio.listen_for_turn(timeout=10, retry_unknown=True,
+                                           on_listening=lambda active: ready.append(active))
+        self.assertEqual(result, audio.ListenResult('ok', 'heard you'))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], (10, 10))
+        self.assertGreater(calls[1][0], 0)
+        self.assertLess(calls[1][0], 10)
+        self.assertEqual(calls[1][1], 10)
+        self.assertEqual(ready, [True, False, True, False])
+        self.assertEqual(len(sources), 2)
 
     def test_silent_followup_returns_to_wake_listener_in_both_entry_points(self):
         for entry in ('teri_brain.py', 'main.py'):
@@ -270,7 +527,7 @@ class WakeWordTests(unittest.TestCase):
                     return True
                 outcomes = iter((types.SimpleNamespace(status='ok', text='hello'),
                                  types.SimpleNamespace(status='timeout', text=None)))
-                def listen(timeout, on_listening):
+                def listen(timeout, on_listening, retry_unknown=False):
                     events.append(('listen', timeout))
                     on_listening(True)
                     on_listening(False)

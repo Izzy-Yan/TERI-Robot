@@ -536,11 +536,14 @@ class CommandHandler:
             # Face-enrollment and place-naming prompts are follow-ups too.
             # Keep the argument for legacy callers, but give each prompt the
             # same full wait after its microphone is ready.
-            result = listen_for_turn(timeout=FOLLOWUP_LISTEN_TIMEOUT, on_listening=on_listening)
+            result = listen_for_turn(timeout=FOLLOWUP_LISTEN_TIMEOUT, on_listening=on_listening,
+                                     retry_unknown=True)
             if stop_event is not None and stop_event.is_set():
                 raise SessionEnded(shutdown=True)
             if result.status == "ok" and is_end_phrase(result.text):
                 raise SessionEnded()
+            if result.status in ("timeout", "unknown"):
+                raise SessionEnded(silent=True)
             return result.text if result.status == "ok" else None
 
         listener = nested_listen if on_listening is not None else recognize_command
@@ -591,7 +594,7 @@ class CommandHandler:
                 speak(random.choice(self.didnt_understand_responses))
 
         except SessionEnded as exc:
-            if not exc.shutdown:
+            if not exc.shutdown and not exc.silent:
                 speak("Of course. Just say my name if you need me.", expression="happy")
         except Exception as e:
             print(f"Error processing command: {e}")

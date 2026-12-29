@@ -218,9 +218,20 @@ class ConversationTests(unittest.TestCase):
         self.commands.listen_for_turn.return_value = types.SimpleNamespace(status='ok', text="that's all")
         with contextlib.redirect_stdout(io.StringIO()):
             self.handler.handle_command('where are we', None, on_listening=ready)
-        self.commands.listen_for_turn.assert_called_once_with(timeout=10, on_listening=ready)
+        self.commands.listen_for_turn.assert_called_once_with(timeout=10, on_listening=ready, retry_unknown=True)
         self.commands.place_recognizer.learn_place.assert_not_called()
         self.commands.speak.assert_any_call('Of course. Just say my name if you need me.', expression='happy')
+
+    def test_silent_place_followup_returns_without_apology_or_saving(self):
+        self.handler.handle_face_recognition = Mock(return_value=False)
+        self.commands.place_recognizer.recognize_place.return_value = None
+        self.commands.listen_for_turn.return_value = types.SimpleNamespace(status='timeout', text=None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.handler.handle_command('where are we', None, on_listening=Mock())
+        self.commands.place_recognizer.learn_place.assert_not_called()
+        self.assertEqual(self.commands.speak.call_args_list,
+                         [unittest.mock.call("I don't recognize this place. What should I call it?")])
+        self.assertTrue(self.commands.listen_for_turn.call_args.kwargs['retry_unknown'])
 
     def test_end_phrase_cancels_nested_face_enrollment(self):
         face = Mock()
