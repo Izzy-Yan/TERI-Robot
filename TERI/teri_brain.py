@@ -21,9 +21,10 @@ logger = logging.getLogger('Teri')
 try:
     logger.info("Initializing robot modules...")
     from motor_control import init_motor_control, cleanup as motor_cleanup, move_forward, move_backward, turn_left, turn_right
-    from audio_module import get_audio_stream, shutdown_audio_stream, stop_audio_worker, wakeword_detected, reset_wakeword, listen_for_command
+    from audio_module import get_audio_stream, shutdown_audio_stream, stop_audio_worker, wakeword_detected, reset_wakeword, listen_for_turn
     import tts_module
     from robot_face import face_animator, draw_face
+    from conversation_session import run_session
     from commands import handle_command
     import face_module
     from temporal_memory import temporal_memory
@@ -555,7 +556,7 @@ def audio_processing_thread(audio_stream, stop_event):
                     logger.info("Wake word detected!")
                     audio_stream.pause()
                     try:
-                        process_command_sequence()
+                        process_command_sequence(stop_event)
                     finally:
                         reset_wakeword()
             except Exception as e:
@@ -569,61 +570,47 @@ def audio_processing_thread(audio_stream, stop_event):
             logger.error("Error shutting down audio: %s", e)
         logger.info("Audio processing thread exiting")
 
-def process_command_sequence():
-    """Handle the full command processing sequence with improved speech timing"""
+def set_listening(active):
+    """Reflect only the interval in which the recognizer accepts speech."""
+    state.is_listening = active
+    face_animator.set_activity("listening" if active else
+                               "thinking" if state.is_thinking else None)
+
+
+def set_thinking(active):
+    """Show thinking only while the conversation service is being queried."""
+    state.is_thinking = active
+    if active:
+        state.thinking_start_time = time.time()
+    face_animator.set_activity("listening" if state.is_listening else
+                               "thinking" if active else None)
+
+
+def process_command_sequence(stop_event):
+    """Run one bounded interaction while the wake microphone is paused."""
+    state.processing_command = True
     try:
-        # Mark as processing command to prevent overlapping audio operations
-        state.processing_command = True
-        
-        # Speak confirmation
-        speak_with_mouth_sync("Yes?")
-        
-        # Small delay before listening
-        time.sleep(0.5)
-        
-        # Set listening state - show visual indicator
-        state.is_listening = True
-        logger.info("Ready for command - listening indicator active")
-        
-        # Wait for command with timeout
-        command = listen_for_command()
-        
-        # Clear listening state
-        state.is_listening = False
-        
-        if command:
-            logger.info(f"Command detected: {command}")
-            
-            # Set thinking state - show thinking dots
-            state.is_thinking = True
-            state.thinking_start_time = time.time()
-            logger.info("Processing command - thinking indicator active")
-            
-            # Small delay to show thinking animation
-            time.sleep(0.5)
-            
-            # Handle command - commands.py should handle responses internally
-            handle_command(command, face_module)
-            
-            # Clear thinking state
-            state.is_thinking = False
-        else:
-            logger.info("No command detected")
-            speak_with_mouth_sync("I didn't hear anything. Try again when you're ready.")
-            
-        # Small delay before returning to listening mode
-        time.sleep(0.5)
+        run_session(
+            listen=listen_for_turn,
+            handle=lambda command, history, thinking: handle_command(
+                command, face_module, history=history, on_thinking=thinking,
+                on_listening=set_listening, stop_event=stop_event),
+            speak=tts_module.speak,
+            set_listening=set_listening,
+            set_thinking=set_thinking,
+            stop_event=stop_event,
+        )
     except Exception as e:
-        logger.error(f"Error processing command: {e}")
-        traceback.print_exc()
+        logger.error("Error processing command: %s", e)
     finally:
-        # Return to default state
-        state.mouth_state = "closed"
-        state.last_mouth_change = time.time()
-        state.processing_command = False
-        state.is_speaking = False
-        state.is_listening = False
-        state.is_thinking = False
+        try:
+            set_listening(False)
+        finally:
+            try:
+                set_thinking(False)
+            finally:
+                state.processing_command = False
+
 
 # ============= Motor Command Helper (non-blocking & robust) =============
 def send_move_command(direction, duration=None):

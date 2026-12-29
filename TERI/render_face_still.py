@@ -13,6 +13,7 @@ class Surface:
     def __init__(self, image):
         self.image = image.convert('RGBA')
 
+    def copy(self): return Surface(self.image.copy())
     def get_size(self): return self.image.size
     def get_width(self): return self.image.width
     def get_height(self): return self.image.height
@@ -21,7 +22,14 @@ class Surface:
         if len(color) == 3:
             color = (*color, 255)
         layer = Image.new('RGBA', self.image.size, color)
-        self.image = ImageChops.multiply(self.image, layer) if special_flags else layer
+        if special_flags == 1:
+            self.image = ImageChops.multiply(self.image, layer)
+        elif special_flags == 2:
+            rgb = ImageChops.add(self.image.convert('RGB'), layer.convert('RGB'))
+            rgb.putalpha(self.image.getchannel('A'))
+            self.image = rgb
+        else:
+            self.image = layer
 
     def blit(self, source, position, special_flags=0):
         x, y = position
@@ -57,13 +65,14 @@ def main():
         image=types.SimpleNamespace(load=load),
         transform=types.SimpleNamespace(smoothscale=scale, flip=flip),
         Surface=lambda size, flags: Surface(Image.new('RGBA', size)),
-        SRCALPHA=1, BLEND_RGBA_MULT=1)
+        SRCALPHA=1, BLEND_RGBA_MULT=1, BLEND_RGB_ADD=2)
     sys.modules['pygame'] = fake
     from robot_face import draw_face
 
     class Still:
         def update(self, now): return ((0, 0), (0, 0), 1)
         def get_expression(self): return 'smirking'
+        def get_activity(self): return None
         def get_brows(self): return (0, 0.48)
         def get_mouth_fade(self, now): return None
 

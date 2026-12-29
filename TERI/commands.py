@@ -5,7 +5,8 @@ import random
 from datetime import datetime
 from tts_module import speak
 from conversation_response import ConversationReply, parse_conversation_reply
-from audio_module import recognize_command
+from audio_module import recognize_command, listen_for_turn
+from conversation_session import SessionEnded, is_end_phrase, MAX_EXCHANGES, MAX_TURN_CHARS
 from temporal_memory import temporal_memory, EventType, Priority
 from motor_control import move_forward, move_backward, turn_left, turn_right
 from sleep_mode import sleep_mode
@@ -193,7 +194,7 @@ class CommandHandler:
         else:
             return f"I am awake and active. My next weekday alarm is scheduled for {status['next_alarm']}."
 
-    def groq_ai_response(self, prompt):
+    def groq_ai_response(self, prompt, history=None):
         """Return a short conversational response without exposing API secrets."""
         api_key = os.environ.get("GROQ_API_KEY", "").strip()
         if not api_key:
@@ -222,23 +223,29 @@ class CommandHandler:
                                     "playful when appropriate, and occasionally gently sassy. "
                                     "For serious, distressing, or upsetting topics be kind and direct; "
                                     "never use sarcasm, a smirk, or an eye roll. "
-                                    "Reply with one JSON object only: response is 1-2 spoken sentences; "
+                                    "Reply with one JSON object only: response is the spoken answer; "
                                     "expression is one of neutral, curious, happy, smirk; "
+                                    "Use happy for warm positive help, and curious for gentle confusion; "
                                     "tone is playful or serious; gesture is none or eye-roll. "
                                     "Choose eye-roll rarely, only for lighthearted playful contexts, "
-                                    "never at the user's expense. Do not put labels or formatting in response.")
+                                    "never at the user's expense. Do not put labels or formatting in response. "
+                                    "Prefer a concise spoken answer, but tell a longer story or give "
+                                    "more detail when requested. Ask a question only when genuinely "
+                                    "seeking the user's reply.")
                     },
-                    {
-                        "role": "user",
-                        "content": f"Answer in 1-2 complete sentences: {prompt}"
-                    }
+                    *[message for user, assistant in (history or [])[-MAX_EXCHANGES:]
+                      for message in ({"role": "user", "content": user[:MAX_TURN_CHARS]},
+                                      {"role": "assistant", "content": assistant[:MAX_TURN_CHARS]})],
+                    {"role": "user", "content": prompt[:MAX_TURN_CHARS]}
                 ],
                 max_completion_tokens=1024,
                 temperature=0.3,
                 **model_options
             )
             text = response.choices[0].message.content or ""
-            return parse_conversation_reply(text, prompt)
+            context = " ".join(user[:MAX_TURN_CHARS] + " " + assistant[:MAX_TURN_CHARS]
+                               for user, assistant in (history or [])[-MAX_EXCHANGES:])
+            return parse_conversation_reply(text, context + " " + prompt)
         except groq.RateLimitError:
             return ConversationReply("I've reached my conversation limit for now. Please try again later.")
         except groq.APIConnectionError:
@@ -439,7 +446,7 @@ class CommandHandler:
 
         return False
 
-    def handle_place_recognition(self, command):
+    def handle_place_recognition(self, command, listen=recognize_command):
         """Handle place recognition commands - IMPROVED MATCHING"""
         command_lower = command.lower()
         
@@ -462,7 +469,7 @@ class CommandHandler:
                 speak(f"We are in {place}.")
             else:
                 speak("I don't recognize this place. What should I call it?")
-                new_place = recognize_command()
+                new_place = listen()
                 if new_place and new_place.strip():
                     place_recognizer.learn_place(new_place)
                     speak(f"Got it! I'll remember this as {new_place}.")
@@ -471,7 +478,7 @@ class CommandHandler:
             return True
         return False
 
-    def handle_face_recognition(self, command, face_module):
+    def handle_face_recognition(self, command, face_module, listen=recognize_command, on_thinking=None):
         """Handle face recognition commands - IMPROVED MATCHING"""
         command_lower = command.lower()
         
@@ -491,7 +498,10 @@ class CommandHandler:
         
         if any(trigger in command_lower for trigger in face_triggers):
             print("[Commands] Face recognition triggered")
-            face_module.handle_face_recognition(speak, recognize_command)
+            if on_thinking is None:
+                face_module.handle_face_recognition(speak, listen)
+            else:
+                face_module.handle_face_recognition(speak, listen, set_thinking=on_thinking)
             return True
         return False
 
@@ -501,14 +511,16 @@ class CommandHandler:
         
         for key, response in self.built_in_commands.items():
             if key == command_clean or key in command_clean:
-                if callable(response):
-                    speak(response())
+                text = response() if callable(response) else response
+                if key in ("hello", "hi", "hey", "thank you", "thanks", "good job"):
+                    speak(text, expression="happy")
                 else:
-                    speak(response)
-                return True
+                    speak(text)
+                return text
         return False
 
-    def handle_command(self, command, face_module):
+    def handle_command(self, command, face_module, history=None, on_thinking=None,
+                       on_listening=None, stop_event=None):
         """Main command handler with improved priority order"""
         if not command or not command.strip():
             speak(random.choice(self.didnt_understand_responses))
@@ -517,15 +529,26 @@ class CommandHandler:
         command = command.strip()
         print(f"Processing command: {command}")
 
+        def nested_listen(timeout=5):
+            if stop_event is not None and stop_event.is_set():
+                raise SessionEnded(shutdown=True)
+            result = listen_for_turn(timeout=timeout, on_listening=on_listening)
+            if stop_event is not None and stop_event.is_set():
+                raise SessionEnded(shutdown=True)
+            if result.status == "ok" and is_end_phrase(result.text):
+                raise SessionEnded()
+            return result.text if result.status == "ok" else None
+
+        listener = nested_listen if on_listening is not None else recognize_command
         try:
             # PRIORITY ORDER - Check specialized commands FIRST
             
             # 1. Face recognition (HIGH PRIORITY)
-            if self.handle_face_recognition(command, face_module):
+            if self.handle_face_recognition(command, face_module, listen=listener, on_thinking=on_thinking):
                 return
 
             # 2. Place recognition (HIGH PRIORITY)
-            if self.handle_place_recognition(command):
+            if self.handle_place_recognition(command, listen=listener):
                 return
 
             # 3. Sleep mode commands
@@ -545,16 +568,27 @@ class CommandHandler:
                 return
 
             # 7. Built-in commands
-            if self.handle_built_in_command(command):
-                return
+            builtin_reply = self.handle_built_in_command(command)
+            if builtin_reply:
+                return builtin_reply
 
-            # 8. AI response as fallback
-            ai_response = self.groq_ai_response(command)
+            # Only the provider wait is thinking; speech has its own expression.
+            if on_thinking:
+                on_thinking(True)
+            try:
+                ai_response = self.groq_ai_response(command, history=history)
+            finally:
+                if on_thinking:
+                    on_thinking(False)
             if ai_response:
                 speak(ai_response.text, expression=ai_response.expression, gesture=ai_response.gesture)
+                return ai_response.text
             else:
                 speak(random.choice(self.didnt_understand_responses))
 
+        except SessionEnded as exc:
+            if not exc.shutdown:
+                speak("Of course. Just say my name if you need me.", expression="happy")
         except Exception as e:
             print(f"Error processing command: {e}")
             speak("I encountered an error processing that command. Please try again.")
@@ -563,6 +597,6 @@ class CommandHandler:
 command_handler = CommandHandler()
 
 # Maintain backward compatibility
-def handle_command(command, face_module):
-    """Backward compatible function"""
-    return command_handler.handle_command(command, face_module)
+def handle_command(command, face_module, history=None, on_thinking=None, on_listening=None, stop_event=None):
+    """Dispatch built-ins first, then Groq with optional session context."""
+    return command_handler.handle_command(command, face_module, history, on_thinking, on_listening, stop_event)

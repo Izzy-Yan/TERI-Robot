@@ -41,6 +41,24 @@ class FaceTests(unittest.TestCase):
         self.assertLess(face.update(1.1)[2], 0.1)
         self.assertEqual(face.update(1.21)[2], 1)
 
+    def test_thinking_is_subtle_varied_and_preserves_explicit_gaze(self):
+        face = FaceAnimator(rng=random.Random(2), now=0)
+        face.set_gaze(1, 0, 'right')
+        face.set_activity('thinking')
+        left, right, openness = face.update(0.2)
+        self.assertLess(left[1], 0)
+        self.assertGreater(right[0], 0)
+        self.assertAlmostEqual(openness, 0.88)
+        self.assertGreater(face.get_brows()[0], 0)
+        face.set_activity(None)
+        face.set_activity('thinking')
+        self.assertEqual(face._thinking_variant, 2)
+        face.set_activity('listening')
+        self.assertEqual(face.get_activity(), 'listening')
+        self.assertEqual(face.get_expression(), 'neutral')
+        with self.assertRaises(ValueError):
+            face.set_activity('unsupported')
+
     def test_brows_are_independently_controlled_and_release_to_expression(self):
         face = FaceAnimator(rng=random.Random(2), now=0)
         face.set_brow(1, 'left')
@@ -124,9 +142,9 @@ class FaceTests(unittest.TestCase):
 
     def test_render_selects_independent_gaze_blink_and_audio_layers(self):
         import robot_face
-        keys = ['plate', 'socket', 'socket_right', 'iris', 'brow', 'brow_right',
+        keys = ['plate', 'socket', 'socket_right', 'iris', 'iris_listening', 'brow', 'brow_right',
                 'mask_2', 'mask_2_right', 'lid_2', 'lid_2_right',
-                'mouth_smirking_open']
+                'mouth_smirking_open', 'mouth_smirking_closed']
         cache = Mock()
         cache.assets = {key: key for key in keys}
         cache.eye_work = Mock()
@@ -147,9 +165,15 @@ class FaceTests(unittest.TestCase):
         cache.eye_work.blit.assert_any_call('iris', (108, 26))
         cache.eye_work.blit.assert_any_call('mask_2', (0, 0), special_flags=1)
         cache.eye_work.blit.assert_any_call('mask_2_right', (0, 0), special_flags=1)
+        cache.eye_work.reset_mock()
+        animator.get_activity.return_value = 'listening'
+        with patch.dict(sys.modules, {'pygame': pygame}), patch.object(robot_face, '_face_art_cache', cache):
+            draw_face(surface, animator, mouth_open=False)
+        cache.eye_work.blit.assert_any_call('iris_listening', (64, 26))
 
     def test_cache_reuses_scaled_art_until_scale_or_brightness_changes(self):
         class Layer:
+            def copy(self): return Layer()
             def get_width(self): return 100
             def get_height(self): return 50
             def get_size(self): return (100, 50)
@@ -158,7 +182,7 @@ class FaceTests(unittest.TestCase):
             image=types.SimpleNamespace(load=Mock(side_effect=lambda path: Layer())),
             transform=types.SimpleNamespace(smoothscale=Mock(side_effect=lambda source, size: Layer()),
                                             flip=Mock(side_effect=lambda source, x, y: Layer())),
-            Surface=Mock(side_effect=lambda *args: Layer()), SRCALPHA=1, BLEND_RGBA_MULT=2)
+            Surface=Mock(side_effect=lambda *args: Layer()), SRCALPHA=1, BLEND_RGBA_MULT=2, BLEND_RGB_ADD=3)
         cache = FaceArtCache()
         cache.prepare(pygame, 1, 1)
         calls = pygame.image.load.call_count

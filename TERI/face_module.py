@@ -117,29 +117,19 @@ def update_known_face(known_faces, index, new_encoding):
     except Exception as e:
         logger.error(f"Error updating known face: {e}")
 
-def handle_face_recognition(speak, recognize_command):
+def handle_face_recognition(speak, recognize_command, set_thinking=None):
     """Main face recognition handler - speak parameter is passed from commands.py"""
     logger.info("Starting face recognition...")
     
-    # Import state from main if needed for thinking indicator
+    if set_thinking:
+        set_thinking(True)
     try:
-        from main import state
-        state.is_thinking = True
-    except:
-        pass
-    
-    # Load known faces
-    known_faces = load_known_faces()
-    
-    # Collect new face encoding
-    new_encoding = collect_consistent_face_encoding()
-    
-    try:
-        from main import state
-        state.is_thinking = False
-    except:
-        pass
-    
+        known_faces = load_known_faces()
+        new_encoding = collect_consistent_face_encoding()
+    finally:
+        if set_thinking:
+            set_thinking(False)
+
     if new_encoding is None:
         update_recognition_state()
         speak("I don't see any face right now. Please make sure you're in front of the camera.")
@@ -183,43 +173,15 @@ def handle_face_recognition(speak, recognize_command):
     
     speak("I don't recognize this face. What is your name?")
     
-    # Show listening indicator
-    try:
-        from main import state
-        state.is_listening = True
-    except:
-        pass
-    
     time.sleep(0.5)  # Small delay after speaking before listening
     new_name = recognize_command(timeout=8)
-    
-    # Clear listening indicator
-    try:
-        from main import state
-        state.is_listening = False
-    except:
-        pass
     
     if new_name and new_name.strip():
         new_name = new_name.strip()
         speak(f"Should I remember you as {new_name}? Please say yes or no.")
         
-        # Show listening indicator
-        try:
-            from main import state
-            state.is_listening = True
-        except:
-            pass
-        
         time.sleep(0.5)  # Small delay after speaking before listening
         confirmation = recognize_command(timeout=5)
-        
-        # Clear listening indicator
-        try:
-            from main import state
-            state.is_listening = False
-        except:
-            pass
         
         if confirmation and any(word in confirmation.lower() for word in ["yes", "yeah", "yep", "correct", "sure"]):
             known_faces["encodings"].append(new_encoding)

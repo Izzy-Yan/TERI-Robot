@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import logging
 import math
+from typing import NamedTuple
 
 import numpy as np
 import pyaudio
@@ -206,6 +207,48 @@ def recognize_command(timeout=5):
     except Exception as e:
         logger.error(f"Error in recognize_command: {e}")
         return None
+
+class ListenResult(NamedTuple):
+    status: str  # ok, timeout, unknown, error
+    text: str = None
+
+
+def listen_for_turn(timeout=4, on_listening=None):
+    """Capture one bounded phrase; signal only the actual microphone wait.
+
+    The wake stream must already be paused. Recognition runs after the mic is
+    closed, so the listening indicator cannot be mistaken for readiness then.
+    """
+    recognizer = sr.Recognizer()
+    recognizer.energy_threshold = 300
+    recognizer.dynamic_energy_threshold = True
+    recognizer.pause_threshold = 0.8
+    try:
+        with sr.Microphone() as source:
+            recognizer.adjust_for_ambient_noise(source, duration=0.3)
+            try:
+                if on_listening:
+                    on_listening(True)
+                logger.info("Ready for speech")
+                audio = recognizer.listen(source, timeout=timeout, phrase_time_limit=10)
+            finally:
+                if on_listening:
+                    on_listening(False)
+        try:
+            return ListenResult('ok', recognizer.recognize_google(audio).strip().lower())
+        except sr.UnknownValueError:
+            logger.info("Speech was not understood")
+            return ListenResult('unknown')
+        except sr.RequestError as exc:
+            logger.warning("Speech recognition unavailable: %s", exc)
+            return ListenResult('error')
+    except sr.WaitTimeoutError:
+        logger.info("Listening window timed out")
+        return ListenResult('timeout')
+    except Exception as exc:
+        logger.error("Command capture failed: %s", exc)
+        return ListenResult('error')
+
 
 def listen_for_command():
     """Alias for recognize_command() to match the function call in main.py"""

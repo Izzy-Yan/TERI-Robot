@@ -127,6 +127,46 @@ class WakeWordTests(unittest.TestCase):
                                  "listen", "microphone closed", "recognize"])
         recognizer.listen.assert_called_once_with(unittest.mock.ANY, timeout=5, phrase_time_limit=10)
 
+    def test_turn_readiness_only_during_capture_and_clears_on_failures(self):
+        for outcome in ('ok', 'timeout', 'unknown', 'capture_error', 'calibration_error'):
+            with self.subTest(outcome=outcome):
+                audio = load_audio()
+                for name in ('WaitTimeoutError', 'UnknownValueError', 'RequestError'):
+                    setattr(audio.sr, name, type(name, (Exception,), {}))
+                events = []
+                recognizer = Mock()
+                recognizer.adjust_for_ambient_noise.side_effect = lambda *a, **k: events.append('calibrate')
+                recognizer.listen.side_effect = lambda *a, **k: events.append('capture') or b'audio'
+                recognizer.recognize_google.side_effect = lambda _: events.append('recognize') or 'Hello'
+                if outcome == 'timeout':
+                    recognizer.listen.side_effect = audio.sr.WaitTimeoutError()
+                elif outcome == 'unknown':
+                    recognizer.recognize_google.side_effect = audio.sr.UnknownValueError()
+                elif outcome == 'capture_error':
+                    recognizer.listen.side_effect = OSError('capture failed')
+                elif outcome == 'calibration_error':
+                    recognizer.adjust_for_ambient_noise.side_effect = OSError('calibration failed')
+                mic = Mock()
+                mic.__enter__ = Mock(return_value=object())
+                mic.__exit__ = Mock(return_value=False, side_effect=lambda *a: events.append('closed'))
+                audio.sr.Recognizer = Mock(return_value=recognizer)
+                audio.sr.Microphone = Mock(return_value=mic)
+                reply = audio.listen_for_turn(timeout=4, on_listening=lambda active: events.append(active))
+                expected = {'ok': 'ok', 'timeout': 'timeout', 'unknown': 'unknown',
+                            'capture_error': 'error', 'calibration_error': 'error'}[outcome]
+                self.assertEqual(reply.status, expected)
+                if outcome == 'ok':
+                    self.assertEqual(events, ['calibrate', True, 'capture', False, 'closed', 'recognize'])
+                    self.assertEqual(reply.text, 'hello')
+                    recognizer.listen.assert_called_once_with(unittest.mock.ANY, timeout=4, phrase_time_limit=10)
+                elif outcome != 'calibration_error':
+                    self.assertIn(True, events)
+                    self.assertIn(False, events)
+                    self.assertLess(events.index(True), events.index(False))
+                    self.assertLess(events.index(False), events.index('closed'))
+                else:
+                    self.assertNotIn(True, events)
+
     def test_silence_read_failure_is_not_silently_retried(self):
         audio = load_audio()
         stream = Mock()
@@ -134,6 +174,17 @@ class WakeWordTests(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "microphone failed"):
             audio.wait_for_silence(types.SimpleNamespace(stream=stream))
         stream.read.assert_called_once_with(1024)
+
+    def test_face_sampling_clears_thinking_on_failure(self):
+        tree = ast.parse((ROOT / 'TERI/face_module.py').read_text())
+        func = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                    and n.name == 'handle_face_recognition')
+        thinking = Mock()
+        env = {'logger': Mock(), 'load_known_faces': Mock(side_effect=OSError('read failed'))}
+        exec(compile(ast.Module(body=[func], type_ignores=[]), 'face_module.py', 'exec'), env)
+        with self.assertRaises(OSError):
+            env['handle_face_recognition'](Mock(), Mock(), set_thinking=thinking)
+        self.assertEqual(thinking.call_args_list, [unittest.mock.call(True), unittest.mock.call(False)])
 
     def test_stream_close_and_reopen(self):
         audio = load_audio()
@@ -165,7 +216,7 @@ class WakeWordTests(unittest.TestCase):
                 stream.resume.side_effect = lambda: calls.append("resume")
                 stream.pause.side_effect = lambda: calls.append("pause")
                 env = {"logger": Mock(), "wakeword_detected": lambda s: True,
-                       "process_command_sequence": lambda: (calls.append("command"), stop.set()),
+                       "process_command_sequence": lambda stop_event: (calls.append("command"), stop.set()),
                        "reset_wakeword": lambda: calls.append("reset"),
                        "shutdown_audio_stream": lambda s: calls.append("close")}
                 exec(compile(ast.Module(body=[func], type_ignores=[]), entry, "exec"), env)
@@ -203,7 +254,7 @@ class WakeWordTests(unittest.TestCase):
                 func = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
                             and n.name == "audio_processing_thread")
                 env = {"logger": Mock(), "wakeword_detected": audio.wakeword_detected,
-                       "process_command_sequence": lambda: calls.append("command"),
+                       "process_command_sequence": lambda stop_event: calls.append("command"),
                        "reset_wakeword": audio.reset_wakeword,
                        "shutdown_audio_stream": audio.shutdown_audio_stream}
                 exec(compile(ast.Module(body=[func], type_ignores=[]), entry, "exec"), env)
@@ -225,7 +276,7 @@ class WakeWordTests(unittest.TestCase):
                 closed = threading.Event()
                 stream = Mock()
                 stream.close.side_effect = closed.set
-                def interaction():
+                def interaction(stop_event):
                     entered.set()
                     if not release.wait(3):
                         raise AssertionError("interaction was not released")

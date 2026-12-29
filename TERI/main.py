@@ -21,9 +21,10 @@ logger = logging.getLogger('Teri')
 try:
     logger.info("Initializing robot modules...")
     from motor_control import init_motor_control, cleanup as motor_cleanup, move_forward, move_backward, turn_left, turn_right
-    from audio_module import get_audio_stream, shutdown_audio_stream, stop_audio_worker, wakeword_detected, reset_wakeword, listen_for_command_fast
+    from audio_module import get_audio_stream, shutdown_audio_stream, stop_audio_worker, wakeword_detected, reset_wakeword, listen_for_turn
     import tts_module
     from robot_face import face_animator, draw_face
+    from conversation_session import run_session
     from commands import handle_command
     import face_module
     from temporal_memory import temporal_memory
@@ -361,7 +362,7 @@ def audio_processing_thread(audio_stream, stop_event):
                     logger.info("Wake word detected!")
                     audio_stream.pause()
                     try:
-                        process_command_sequence()
+                        process_command_sequence(stop_event)
                     finally:
                         reset_wakeword()
             except Exception as e:
@@ -375,41 +376,47 @@ def audio_processing_thread(audio_stream, stop_event):
             logger.error("Error shutting down audio: %s", e)
         logger.info("Audio processing thread exiting")
 
-def process_command_sequence():
-    """Command processing with visual feedback"""
+def set_listening(active):
+    """Reflect only the interval in which the recognizer accepts speech."""
+    state.is_listening = active
+    face_animator.set_activity("listening" if active else
+                               "thinking" if state.is_thinking else None)
+
+
+def set_thinking(active):
+    """Show thinking only while the conversation service is being queried."""
+    state.is_thinking = active
+    if active:
+        state.thinking_start_time = time.time()
+    face_animator.set_activity("listening" if state.is_listening else
+                               "thinking" if active else None)
+
+
+def process_command_sequence(stop_event):
+    """Run one bounded interaction while the wake microphone is paused."""
+    state.processing_command = True
     try:
-        state.processing_command = True
-        state.is_listening = True  # Show "Listening..."
-        
-        speak_with_mouth_sync("Yes?").join()
-        time.sleep(0.3)  # Brief pause
-        
-        command = listen_for_command_fast()
-        
-        state.is_listening = False  # Stop showing "Listening..."
-        
-        if command:
-            logger.info(f"Command: {command}")
-            state.is_thinking = True  # Show "Thinking..."
-            
-            handle_command(command, face_module)
-            
-            state.is_thinking = False  # Stop showing "Thinking..."
-        else:
-            logger.info("No command detected")
-            speak_with_mouth_sync("I didn't catch that.")
-        
-        time.sleep(0.1)  # Minimal delay before next wake word
-        
+        run_session(
+            listen=listen_for_turn,
+            handle=lambda command, history, thinking: handle_command(
+                command, face_module, history=history, on_thinking=thinking,
+                on_listening=set_listening, stop_event=stop_event),
+            speak=tts_module.speak,
+            set_listening=set_listening,
+            set_thinking=set_thinking,
+            stop_event=stop_event,
+        )
     except Exception as e:
-        logger.error(f"Error processing command: {e}")
-        state.is_thinking = False
-        state.is_listening = False
+        logger.error("Error processing command: %s", e)
     finally:
-        state.mouth_state = "closed"
-        state.last_mouth_change = time.time()
-        state.processing_command = False
-        state.is_speaking = False
+        try:
+            set_listening(False)
+        finally:
+            try:
+                set_thinking(False)
+            finally:
+                state.processing_command = False
+
 
 # Motor Commands
 def send_move_command(direction, duration=None):

@@ -12,6 +12,8 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "TERI"))
 from conversation_response import ConversationReply, parse_conversation_reply
+from conversation_session import run_session
+import threading
 
 
 def load_commands():
@@ -20,6 +22,7 @@ def load_commands():
                 "sleep_mode", "place_recognition")}
     modules["tts_module"].speak = Mock()
     modules["audio_module"].recognize_command = Mock()
+    modules["audio_module"].listen_for_turn = Mock()
     memory = modules["temporal_memory"]
     memory.temporal_memory = Mock()
     memory.EventType = Mock()
@@ -164,6 +167,89 @@ class ConversationTests(unittest.TestCase):
             result = self.handler.groq_ai_response('Tell me about the moon')
         self.assertEqual(result, ConversationReply('What a neat idea!', 'curious'))
 
+    def test_groq_receives_recent_bounded_history_in_order(self):
+        self.sdk.Groq.return_value.chat.completions.create.return_value = types.SimpleNamespace(
+            choices=[types.SimpleNamespace(message=types.SimpleNamespace(content='A good question.'))])
+        history = [(f'question {i}' + 'x' * 1500, f'answer {i}') for i in range(6)]
+        with patch.dict(os.environ, {"GROQ_API_KEY": self.secret}, clear=True), \
+                patch.dict(sys.modules, {"groq": self.sdk}):
+            self.handler.groq_ai_response('Tell me more', history=history)
+        messages = self.sdk.Groq.return_value.chat.completions.create.call_args.kwargs['messages']
+        self.assertEqual(len(messages), 8)
+        self.assertTrue(messages[1]['content'].startswith('question 3'))
+        self.assertEqual(len(messages[1]['content']), 1200)
+        self.assertEqual(messages[-2], {'role': 'assistant', 'content': 'answer 5'})
+        self.assertEqual(messages[-1], {'role': 'user', 'content': 'Tell me more'})
+        self.assertIn('longer story', messages[0]['content'])
+
+    def test_thinking_covers_provider_wait_but_not_speech_or_builtins(self):
+        for name in ('handle_face_recognition', 'handle_place_recognition', 'handle_sleep_commands',
+                     'handle_temporal_commands', 'handle_movement_commands', 'handle_volume_control'):
+            setattr(self.handler, name, Mock(return_value=False))
+        events = []
+        self.handler.groq_ai_response = Mock(side_effect=lambda *a, **k:
+                                             events.append('groq') or ConversationReply('Hello.'))
+        self.commands.speak.side_effect = lambda *a, **k: events.append('speak')
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.handler.handle_command('explain a galaxy', None, on_thinking=lambda active: events.append(active))
+        self.assertEqual(events, [True, 'groq', False, 'speak'])
+        events.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.handler.handle_command('hello', None, on_thinking=lambda active: events.append(active))
+        self.assertEqual(events, ['speak'])
+        self.commands.speak.assert_called_with('Hello! How can I assist you today?', expression='happy')
+
+    def test_thinking_clears_when_provider_raises(self):
+        for name in ('handle_face_recognition', 'handle_place_recognition', 'handle_sleep_commands',
+                     'handle_temporal_commands', 'handle_movement_commands', 'handle_volume_control',
+                     'handle_built_in_command'):
+            setattr(self.handler, name, Mock(return_value=False))
+        self.handler.groq_ai_response = Mock(side_effect=RuntimeError('provider failed'))
+        thinking = Mock()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.handler.handle_command('A new question', None, on_thinking=thinking)
+        self.assertEqual(thinking.call_args_list, [unittest.mock.call(True), unittest.mock.call(False)])
+        self.commands.speak.assert_called_once_with('I encountered an error processing that command. Please try again.')
+
+    def test_end_phrase_cancels_place_naming_without_learning(self):
+        self.handler.handle_face_recognition = Mock(return_value=False)
+        self.commands.place_recognizer.recognize_place.return_value = None
+        ready = Mock()
+        self.commands.listen_for_turn.return_value = types.SimpleNamespace(status='ok', text="that's all")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.handler.handle_command('where are we', None, on_listening=ready)
+        self.commands.listen_for_turn.assert_called_once_with(timeout=5, on_listening=ready)
+        self.commands.place_recognizer.learn_place.assert_not_called()
+        self.commands.speak.assert_any_call('Of course. Just say my name if you need me.', expression='happy')
+
+    def test_end_phrase_cancels_nested_face_enrollment(self):
+        face = Mock()
+        def enrollment(speak, listen):
+            listen(timeout=8)
+            self.fail('Enrollment must stop after the end phrase')
+        face.handle_face_recognition.side_effect = enrollment
+        self.commands.listen_for_turn.return_value = types.SimpleNamespace(status='ok', text="that's all")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.handler.handle_command('recognize face', face, on_listening=Mock())
+        self.commands.speak.assert_called_once_with('Of course. Just say my name if you need me.', expression='happy')
+
+    def test_builtin_question_opens_followup_and_supplies_context_to_groq(self):
+        for name in ('handle_face_recognition', 'handle_place_recognition', 'handle_sleep_commands',
+                     'handle_temporal_commands', 'handle_movement_commands', 'handle_volume_control'):
+            setattr(self.handler, name, Mock(return_value=False))
+        self.handler.groq_ai_response = Mock(return_value=ConversationReply('It is a star.'))
+        listen = Mock(side_effect=[types.SimpleNamespace(status='ok', text='hello'),
+                                   types.SimpleNamespace(status='ok', text='explain the sun')])
+        with contextlib.redirect_stdout(io.StringIO()):
+            run_session(listen, lambda command, history, thinking: self.handler.handle_command(
+                command, None, history=history, on_thinking=thinking),
+                self.commands.speak, Mock(), Mock(), threading.Event())
+        self.handler.groq_ai_response.assert_called_once_with(
+            'explain the sun', history=[('hello', 'Hello! How can I assist you today?')])
+        self.commands.speak.assert_any_call('Hello! How can I assist you today?', expression='happy')
+        self.commands.speak.assert_any_call('It is a star.', expression='neutral', gesture=None)
+        self.assertEqual(listen.call_count, 2)
+
     def test_built_in_commands_precede_groq_and_fallback_is_spoken(self):
         handlers = ("handle_face_recognition", "handle_place_recognition", "handle_sleep_commands",
                     "handle_temporal_commands", "handle_movement_commands", "handle_volume_control")
@@ -174,7 +260,7 @@ class ConversationTests(unittest.TestCase):
             self.handler.handle_command("hello", None)
             self.handler.groq_ai_response.assert_not_called()
             self.handler.handle_command("explain the moon", None)
-        self.handler.groq_ai_response.assert_called_once_with("explain the moon")
+        self.handler.groq_ai_response.assert_called_once_with("explain the moon", history=None)
         self.commands.speak.assert_any_call("A helpful response.", expression="curious", gesture=None)
 
 

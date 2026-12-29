@@ -38,6 +38,8 @@ class FaceAnimator:
         self._override = [None, None]
         self._brow_override = [None, None]
         self._brows = [0.0, 0.0]
+        self._activity = None
+        self._thinking_variant = 0
         self._roll_started = None
         self._previous_expression = "neutral"
         self._expression = "neutral"
@@ -64,6 +66,19 @@ class FaceAnimator:
         with self._lock:
             for i in ((0, 1) if eye == "both" else (0,) if eye == "left" else (1,)):
                 self._override[i] = None
+
+    def set_activity(self, activity):
+        """Set a transient listening/thinking state without changing gaze targets."""
+        if activity not in (None, 'listening', 'thinking'):
+            raise ValueError('Unknown face activity')
+        with self._lock:
+            if activity == 'thinking' and self._activity != 'thinking':
+                self._thinking_variant = (self._thinking_variant + 1) % 3
+            self._activity = activity
+
+    def get_activity(self):
+        with self._lock:
+            return self._activity
 
     def set_brow(self, amount, eye="both"):
         """Set independent brow lift from -1 (lowered) to 1 (raised)."""
@@ -137,11 +152,19 @@ class FaceAnimator:
             targets = [value if value is not None else self._idle for value in self._override]
             expression, started = self._expression, self._expression_started
             roll_started = self._roll_started
+            activity = self._activity
+            variant = self._thinking_variant
+            if activity == "thinking":
+                thinking_gaze = ((-0.18, -0.38), (0.15, -0.33), (0.0, -0.43))[variant]
+                targets = [thinking_gaze if value is None else value for value in self._override]
             brow_poses = {"neutral": (0.0, 0.12), "curious": (-0.1, 0.85),
                           "smirking": (-0.15, 0.5), "happy": (0.3, 0.3),
                           "eye-roll": (0.25, 0.65)}
             brow_targets = [value if value is not None else brow_poses[expression][i]
                             for i, value in enumerate(self._brow_override)]
+            if activity == "thinking":
+                brow_targets = [target + (0.24 if self._brow_override[i] is None else 0)
+                                for i, target in enumerate(brow_targets)]
             brow_blend = 1.0 - math.exp(-5.0 * dt)
             self._brows = [value + (target - value) * brow_blend
                            for value, target in zip(self._brows, brow_targets)]
@@ -166,6 +189,8 @@ class FaceAnimator:
                 self._next_blink = now + self._rng.uniform(3.0, 7.0)
             else:
                 openness = max(0.04, abs(2 * phase - 1))
+        if activity == "thinking":
+            openness *= 0.88
         return self._current[0], self._current[1], openness
 
 
@@ -209,6 +234,10 @@ class FaceArtCache:
         # Mirrored masks, lid highlights, and brow retain independent movement.
         for name in ["brow", "socket"] + [f"{kind}_{i}" for kind in ("mask", "lid") for i in range(11)]:
             assets[name + "_right"] = pygame.transform.flip(assets[name], True, False)
+        listening_iris = assets["iris"].copy()
+        listening_iris.fill(tuple(round(channel * key[2] / 255) for channel in (16, 42, 45)) + (0,),
+                            special_flags=pygame.BLEND_RGB_ADD)
+        assets["iris_listening"] = listening_iris
         self.assets = assets
         self.eye_work = pygame.Surface(assets["socket"].get_size(), pygame.SRCALPHA)
         self.key = key
@@ -235,6 +264,7 @@ def draw_face(surface, animator, mouth_open=False, brightness=1.0, now=None):
     surface.blit(art["plate"], point(0, 0))
     left, right, openness = animator.update(now)
     expression = animator.get_expression()
+    activity = animator.get_activity()
     brows = animator.get_brows()
     frame = max(0, min(10, round(openness * 10)))
     for index, (eye_x, gaze) in enumerate(((120, left), (560, right))):
@@ -242,7 +272,8 @@ def draw_face(surface, animator, mouth_open=False, brightness=1.0, now=None):
         work.fill((0, 0, 0, 0))
         work.blit(art["socket" + suffix], (0, 0))
         gx, gy = clamp_gaze(*gaze)
-        work.blit(art["iris"], (round((86 + gx * 22) * scale),
+        iris = "iris_listening" if activity == "listening" else "iris"
+        work.blit(art[iris], (round((86 + gx * 22) * scale),
                                 round((26 + gy * 12) * scale)))
         work.blit(art[f"mask_{frame}" + suffix], (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
         surface.blit(work, point(eye_x, 180))

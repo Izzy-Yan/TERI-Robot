@@ -79,6 +79,46 @@ Launch `python teri_brain.py` or `./start_teri.sh` from the `TERI` directory in 
 
 To test, say “Hey Teri”, wait for the listening prompt, and ask a question that does not match a built-in command, such as “Explain how the moon formed.” Check for a spoken answer and normal animations. Ask for the time to confirm built-in commands still work. For a missing-key check, temporarily run TERI from a shell with `GROQ_API_KEY` unset and ask a non-built-in question; TERI should say its conversation service needs setup. Missing keys, unavailable services, and rate limits produce spoken fallback messages. Requests use a 15-second SDK timeout and do not automatically retry, but other speech and network calls have their own behavior.
 
+### Follow-up conversation and temporary context
+
+After the wake phrase TERI says “Yes?” and listens once. If her spoken answer
+contains a question, she opens another listening window without requiring the
+wake phrase, for up to three follow-ups. Say “that’s all”, “nothing else”,
+“no thanks”, or “goodbye” in a listening window to finish. A silent timeout
+returns to wake-word listening; unclear speech gets a brief clarification and
+then returns to wake-word listening. Face enrollment and place naming already
+have their own prompts; the same end phrases cancel those prompts before a name
+is saved.
+
+Each normal listening window waits up to four seconds for speech to begin and
+captures at most ten seconds of speech, after a short microphone calibration.
+The brighter eyes and listening indicator are active during capture, not
+calibration or cloud transcription. While Groq is responding or face samples are being collected, a subtle upward
+glance, raised brows, and squint indicate thinking; the pose varies between
+requests. Explicit future gaze targets take precedence over the thinking gaze.
+Built-in commands still run first. The assistant favors concise answers, with
+more detail when a story or longer explanation is requested; the provider's
+output limit still bounds the response.
+
+The last three completed user/TERI exchanges within the current wake interaction
+are kept in memory, capped at 1,200 characters per turn, and sent to Groq with
+follow-up requests. They are cleared when that interaction ends: after an answer
+without a question, silence, cancellation, failure, the follow-up limit, or
+shutdown. A new wake phrase starts fresh. This feature does not write history to
+disk; existing logs and the speech and Groq services have their own handling of
+the audio and text. No interruption while TERI speaks is supported.
+
+On the Pi, try asking a non-built-in question that encourages TERI to ask you a
+question, wait for the bright listening eyes, and answer without saying the wake
+phrase. Try “that’s all”, silence, an unrecognized phrase, then a new wake word.
+Check the thinking and listening indicators, a built-in command, and shutdown
+during a listening window. The capture-start timeout does not bound device or
+cloud-service delays; test the speaker/microphone handoff and timing on the Pi.
+A question mark in the spoken answer triggers follow-up listening, so rhetorical
+questions can occasionally open a window. Specialized face and place workflows
+use their own existing prompt limits. No live Pi validation is implied by the
+hardware-free tests.
+
 ### Conversation expressions
 
 Groq is asked for spoken text and separate expression metadata. Valid expressions
