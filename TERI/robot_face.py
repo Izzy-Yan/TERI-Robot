@@ -36,6 +36,7 @@ class FaceAnimator:
         self._rng = rng or random.Random()
         self._lock = threading.Lock()
         self._override = [None, None]
+        self._tracking = None
         self._brow_override = [None, None]
         self._brows = [0.0, 0.0]
         self._activity = None
@@ -66,6 +67,12 @@ class FaceAnimator:
         with self._lock:
             for i in ((0, 1) if eye == "both" else (0,) if eye == "left" else (1,)):
                 self._override[i] = None
+
+    def set_tracking_gaze(self, gaze):
+        """Set or release the lower-priority shared face tracking target."""
+        value = None if gaze is None else clamp_gaze(*gaze)
+        with self._lock:
+            self._tracking = value
 
     def set_activity(self, activity):
         """Set a transient listening/thinking state without changing gaze targets."""
@@ -149,7 +156,9 @@ class FaceAnimator:
             self._idle = (self._rng.uniform(-0.25, 0.25), self._rng.uniform(-0.18, 0.18))
             self._next_idle = now + self._rng.uniform(1.5, 4.0)
         with self._lock:
-            targets = [value if value is not None else self._idle for value in self._override]
+            targets = [value if value is not None else
+                       (self._tracking if self._tracking is not None else self._idle)
+                       for value in self._override]
             expression, started = self._expression, self._expression_started
             roll_started = self._roll_started
             activity = self._activity

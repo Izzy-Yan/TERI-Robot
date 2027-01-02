@@ -29,6 +29,7 @@ try:
     import face_module
     from temporal_memory import temporal_memory
     from shared_camera import init_shared_camera, capture_shared_frame, stop_shared_camera
+    from face_tracking import start_face_tracking, stop_face_tracking
     from place_recognition import place_recognizer
     from sleep_mode import sleep_mode
     logger.info("All modules imported successfully")
@@ -507,6 +508,7 @@ def initialize_hardware():
     
     try:
         init_shared_camera()
+        start_face_tracking(face_animator)
         logger.info("Camera initialized")
     except Exception as e:
         logger.error(f"Camera failed: {e}")
@@ -579,6 +581,7 @@ def main():
         except Exception as e:
             logger.error(f"Motor cleanup error: {e}")
         try:
+            stop_face_tracking()
             stop_shared_camera()
         except Exception as e:
             logger.error(f"Camera cleanup error: {e}")

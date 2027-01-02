@@ -208,7 +208,7 @@ eyelids, brows, and mouth. Each pupil, brow, lid and the mouth can move
 independently. Pygame loads the PNGs once and caches scaled, brightness-adjusted
 layers until the display size or sleep brightness changes. Eleven cached lid
 and mask frames animate blinks; only a small eye surface is composited each
-frame. No live blur, camera tracking, or new runtime package is needed. The
+frame. No live blur is needed. The
 original `open.png` and `closed.png` remain in the repository but are not used
 by the active face displays.
 
@@ -235,7 +235,7 @@ need a wake word or Groq. Test the full robot separately with the normal launch
 instructions, including speaking, pauses, sleep brightness, mode controls,
 listening, and thinking indicators.
 
-A future tracking worker can use the shared controller without touching Pygame:
+Other callers can use the shared controller without touching Pygame:
 
 ```python
 from robot_face import face_animator
@@ -250,8 +250,7 @@ face_animator.clear_brow(eye="right")      # return to expression pose
 
 Coordinates are normalized, with negative x to the left and negative y up;
 out-of-range vectors are clamped. The calls are thread-safe and gaze eases to
-the target. `clear_gaze(eye="left")` releases just one eye. No camera tracking
-is connected or implemented. Groq conversation responses select expressions
+the target. `clear_gaze(eye="left")` releases just one eye. Groq conversation responses select expressions
 from a validated list; other callers can set them manually. The one-shot `eye-roll` temporarily controls
 both pupils, then returns them to their stored targets; switch to another
 expression and back to replay it. Speech still controls the open mouth in every
@@ -266,3 +265,38 @@ neither script is needed on the robot. These are stylized layers rather than
 the reference’s fully rendered 3D surfaces, and blinks use 11 discrete poses.
 The actual Pi frame rate, memory use, and appearance need verification on the
 target display.
+
+
+### Face tracking on the Pi
+
+Face tracking runs automatically in the normal robot launch, including while
+the camera display is selected. It reads the existing shared camera frames and
+uses OpenCV's bundled Haar frontal-face cascade at a reduced resolution and
+about five checks per second. The largest detected face controls the gaze; no
+recognition, enrollment, image saving, or Coral is involved in tracking.
+OpenCV must include its `haarcascade_frontalface_default.xml` data file (as
+the standard Python OpenCV packages do). If it cannot load, a log message is
+emitted and idle gaze continues. The standalone face preview does not start
+the camera or tracker.
+
+Set these environment variables before starting TERI (for example, prefix the
+normal launch command with `TERI_CAMERA_ROTATION=180`):
+
+- `TERI_FACE_TRACKING=0` disables tracking; default `1`.
+- `TERI_CAMERA_ROTATION=0`, `90`, `180`, or `270` rotates the captured image
+  clockwise to make faces upright for detection; default `0`.
+- `TERI_CAMERA_MIRROR=1` reverses horizontal gaze after rotation; default `1`.
+  Set it to `0` if the pupils follow in the wrong horizontal direction.
+- `TERI_CAMERA_FLIP_VERTICAL=1` reverses vertical gaze after rotation; default
+  `0`. These settings affect tracking only, not the camera-mode picture.
+
+To check on the Pi, start TERI normally and confirm camera mode still shows a
+clear live picture. Switch to face mode, stand in front of the camera in good
+light, and move slowly left, right, up, and down. Adjust rotation first if
+upright faces are not detected, then mirror and vertical flip if gaze moves
+the wrong way. Look away or leave the frame: after roughly one second the
+pupils should ease back to idle. Check blinking, speech expressions, thinking
+and an eye roll as well; thinking and eye rolls temporarily take precedence,
+then tracking resumes. Try voice commands and conversation and return to
+camera mode to verify they still work. Run the hardware-independent checks
+with `python -m unittest discover -s tests`.
